@@ -64,14 +64,22 @@ IITC（瀏覽器／IITC Mobile）
 - 拖曳時每一幀都重畫整個地圖，元素多時可能變慢。可以改成拖曳中只畫 Link／Portal，或改用 canvas 快取。
 - Wi-Fi 帳密在編譯時固定。可以參考 diguaqiu 的 `net.c`（NVS 儲存、掃描、螢幕鍵盤）改成在板子上設定。
 - 在板子上點 Portal 不會回傳給 IITC，資料只有 IITC → 板子單向。
-- 沒有底圖（地圖圖磚）。
+- 底圖圖磚每張都要重新做 TLS 握手（CartoDB、Esri 都回 `Connection: close`），一張約 0.6 秒。
+  開 `CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS` 加速會和 `MBEDTLS_DYNAMIC_BUFFER` 衝突，關連線時弄壞 heap（實測），所以沒開。
+- IITC 內建的 CARTO 金鑰會用完每月額度（2026-12 實測回 429），這時板子自動改用 Esri 深灰底圖。
 
 ## 6. 可能的下一步
 
 - 在板子上設定 Wi-Fi（移植 diguaqiu 的 `net.c` 和 `ui_settings`）。
 - 板子 → IITC 雙向：plugin 輪詢 `GET /api/events`，在板子上點 Portal 時，IITC 跟著選取。
 - 縮放到一定程度時顯示 Portal 名稱。
-- 底圖：板子自己抓 OSM 圖磚，或由 plugin 一起送。
+
+## 6.5 後續已完成（2026-12-22，在 macOS + ESP-IDF v5.3 上）
+
+- 燒到實機：螢幕、觸控、Wi-Fi、HTTPS 都正常；plugin 從 IITC 實際送資料成功。
+- `GET /api/screenshot`：回傳畫面的 BMP，不用看實機也能確認畫面。
+- 底圖：`main/tiles.c` 下載、解碼（LVGL 內附的 lodepng、TJpgDec）、快取圖磚；縮放改成 2 的次方，圖磚 1:1 顯示。
+  注意 LVGL 改過的 lodepng 輸出的是 `lv_draw_buf_t`，不是一般的像素陣列。
 
 ## 7. 建置環境備註
 

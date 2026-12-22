@@ -19,6 +19,7 @@ IITC 是在 `intel.ingress.com` 網頁裡執行的 userscript，需要 Google �
 - 登入、向 Intel 伺服器要資料都由原本的 IITC 處理，板子不碰 Ingress 帳號。
 - IITC 每次重新整理地圖後，plugin 把可視範圍（外加 20%）的 Portal、Link、Field 送到板子。
 - 在 IITC 點選 Portal 後，plugin 送出詳細資料（Mod、共振器、擁有者），板子自動打開資訊面板。
+- 底圖：plugin 一起送出 IITC 目前底圖的圖磚網址，板子自己透過 Wi-Fi 下載圖磚（見下面的「底圖」）。
 
 板級程式（`main/board.c`：RGB 時序、CH422G、GT911、防閃爍設定）取自
 [rk1029/diguaqiu-esp32-all](https://github.com/rk1029/diguaqiu-esp32-all)。
@@ -26,7 +27,7 @@ IITC 是在 `intel.ingress.com` 網頁裡執行的 userscript，需要 Google �
 ## 板子上的操作
 
 - 拖曳：平移地圖
-- 右下 `+`／`−`：縮放；`⌂`：回到 IITC 的畫面範圍
+- 左下 `+`／`−`：縮放（每次 2 倍，圖磚才能 1:1 顯示）；`⌂`：回到 IITC 的畫面範圍
 - 點 Portal：右側顯示等級、陣營、血量、共振器數量；在 IITC 選過的 Portal 會多顯示 Mod 和共振器
 - 上方狀態列：IP、各陣營 Portal 數、Link／Field 數、IITC 縮放等級、資料多久前更新
 
@@ -70,6 +71,17 @@ python -m esptool --chip esp32s3 write_flash 0x310000 你的字型.ttf
 > `intel.ingress.com` 是 https 頁面，瀏覽器不准它送資料到 `http://`，所以一定要走 https。
 > Chrome 的「區域網路存取」保護可能會詢問是否允許這個網站存取區網裝置，請按允許。
 
+## 底圖
+
+- IITC 用一般的圖磚底圖（CartoDB、OpenStreetMap 等）時，板子顯示同一個底圖。
+- IITC 用 Google 底圖（或 Bing 這類由程式產生網址的底圖）時，板子改用 **CartoDB Dark Matter**，
+  網址取自 IITC 自己的 CartoDB 圖層，所以會帶上 IITC「API keys」頁面設定的 CARTO 金鑰。
+- 底圖回 HTTP 錯誤時（例如 CARTO 金鑰的每月額度用完時回 429），板子整張地圖改用
+  **Esri World Dark Gray Base**（不需要金鑰），直到 plugin 送來不同的底圖或重開機。
+- 圖磚是 256×256 的 PNG 或 JPEG，下載後解碼成 RGB565，快取 20 張在 PSRAM。
+  CartoDB 每次回應都關閉連線，每張圖磚都要重新做 TLS 握手，大約 0.6 秒；一個畫面約 12 張，第一次大約 8 秒。
+- 右下角顯示底圖出處，這是 CARTO、OpenStreetMap、Esri 的使用條件。
+
 ## 傳輸協定（v1）
 
 `POST /api/map`，`Content-Type: text/plain`，內容是 JSON：
@@ -85,6 +97,18 @@ python -m esptool --chip esp32s3 write_flash 0x310000 你的字型.ttf
 }
 ```
 
+`tiles` 是選填欄位（plugin 0.2.0 起）：
+
+```json
+"tiles": {
+  "url": "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png?key=...", "min": 0, "max": 18,
+  "attr": "(c) OpenStreetMap contributors, (c) CartoDB",
+  "fallback": { "url": "https://server.arcgisonline.com/.../tile/{z}/{y}/{x}", "min": 0, "max": 16, "attr": "..." }
+}
+```
+
+網址裡板子只代換 `{z}` `{x}` `{y}` `{-y}` `{r}`，其他參數（子網域、`{theme}`、金鑰）plugin 已經先換好。
+
 `team` 同 IITC：0 中立、1 反抗軍、2 啟蒙軍、3 Machina。上限：Portal 3000、Link 3000、Field 2000，body 最大 1 MB。
 
 `POST /api/portal`：
@@ -98,11 +122,13 @@ python -m esptool --chip esp32s3 write_flash 0x310000 你的字型.ttf
 }
 ```
 
-`GET /api/status` 回傳收到的次數、距上次更新的毫秒數和剩餘記憶體。
+`GET /api/status` 回傳收到的次數、距上次更新的毫秒數、剩餘記憶體和圖磚數（快取中、成功、失敗）。
+
+`GET /api/screenshot` 回傳目前畫面的 800×480 BMP，大約 750 KB（除錯用）。
 
 ## 限制
 
 - 板子只顯示 IITC 送來的資料，不能自己向 Intel 要資料；在板子上平移到 IITC 範圍外會是空白。
-- 不畫底圖（地圖圖磚），只畫 Portal、Link、Field。
+- Google 底圖沒辦法在板子上顯示（只能透過 Google Maps 的 JavaScript API 使用），改用 CartoDB Dark Matter。
 - 跨換日線（經度 ±180°）的 Link／Field 不處理。
 - Wi-Fi 帳密在編譯時設定（menuconfig）。

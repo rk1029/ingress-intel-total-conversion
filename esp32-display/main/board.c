@@ -309,6 +309,22 @@ esp_err_t board_init(lv_display_t **out_disp, lv_indev_t **out_touch)
     return ESP_OK;
 }
 
+const uint16_t *board_screen_fb(void)
+{
+    void *fb[2] = {NULL, NULL};
+    if (!s_panel || esp_lcd_rgb_panel_get_frame_buffer(s_panel, 2, &fb[0], &fb[1]) != ESP_OK) {
+        return NULL;
+    }
+    /* direct mode 雙緩衝：LVGL 下一幀要畫的是 active，正在顯示的是另一個。
+     * active 要等下一次重繪開始時才會從顯示中的那個同步，所以讀另一個。 */
+    lv_display_t *disp = lv_display_get_default();
+    lv_draw_buf_t *act = disp ? lv_display_get_buf_active(disp) : NULL;
+    if (act && act->data == fb[0]) {
+        return fb[1];
+    }
+    return fb[0];
+}
+
 i2c_master_bus_handle_t board_i2c_bus(void)
 {
     return s_i2c_bus;

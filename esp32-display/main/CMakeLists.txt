@@ -23,7 +23,7 @@ if(NOT EXISTS "${CERT_FILE}" OR NOT EXISTS "${KEY_FILE}")
 endif()
 
 idf_component_register(
-    SRCS "main.c" "board.c" "wifi.c" "server.c" "model.c" "font.c" "ui.c" "geo.c"
+    SRCS "main.c" "board.c" "wifi.c" "server.c" "model.c" "font.c" "ui.c" "geo.c" "tiles.c"
     INCLUDE_DIRS "."
-    REQUIRES esp_https_server esp_http_server esp_wifi esp_netif nvs_flash json esp_partition esp_timer esp_lcd driver
+    REQUIRES esp_https_server esp_http_server esp_wifi esp_netif nvs_flash json esp_partition esp_timer esp_lcd driver esp_http_client mbedtls
     EMBED_TXTFILES "certs/servercert.pem" "certs/prvtkey.pem")

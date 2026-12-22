@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "geo.h"
+#include "tiles.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,6 +55,12 @@ typedef struct {
     /* IITC 可視範圍，投影後（相對中心的像素） */
     float min_x, min_y, max_x, max_y;
     char selected[MODEL_GUID_LEN];
+    /* IITC 中心點在縮放等級 zoom 的世界像素座標（畫底圖圖磚用） */
+    double center_x, center_y;
+
+    /* 底圖圖磚來源（plugin 的 "tiles" 和 "tiles.fallback"；沒有時 url 是空字串） */
+    tiles_source_t tiles;
+    tiles_source_t tiles_fallback;
 
     model_portal_t *portals;
     size_t portal_count;

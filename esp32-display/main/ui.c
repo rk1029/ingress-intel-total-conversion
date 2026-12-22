@@ -8,6 +8,7 @@
 #include "esp_timer.h"
 #include "font.h"
 #include "geo.h"
+#include "tiles.h"
 #include "wifi.h"
 
 #define BAR_H    40
@@ -16,9 +17,10 @@
 #define PANEL_W  330
 #define HIT_R    26      /* 點 Portal 的判定半徑（像素） */
 #define DRAG_MIN 8       /* 移動超過這麼多像素才算拖曳，不算點擊 */
-#define ZOOM_STEP 1.5f
-#define SCALE_MIN 0.05f
-#define SCALE_MAX 40.0f
+/* 縮放一律是 2 的次方，圖磚才能 1:1 直接貼上（不必縮放，清楚也快） */
+#define ZOOM_STEP 2.0f
+#define SCALE_MIN (1.0f / 32)
+#define SCALE_MAX 32.0f
 
 /* 同 IITC 的 window.COLORS：中立、反抗軍、啟蒙軍、Machina */
 static const uint32_t TEAM_COLORS[TEAM_COUNT] = {0xFF6600, 0x0088FF, 0x03DC03, 0xFF0028};
@@ -53,6 +55,7 @@ static lv_obj_t *s_status_left;
 static lv_obj_t *s_status_right;   /* Link／Field 數、縮放、更新時間 */
 static lv_obj_t *s_status_team[TEAM_COUNT];  /* 各陣營 Portal 數（只用 RES、ENL、MAC） */
 static lv_obj_t *s_empty_label;
+static lv_obj_t *s_attr_label;
 static lv_obj_t *s_panel;
 static lv_obj_t *s_panel_title;
 static lv_obj_t *s_panel_body;
@@ -71,7 +74,8 @@ static void view_fit(void)
     const float h = s_map->max_y - s_map->min_y;
     float s = 1.0f;
     if (w > 1 && h > 1) {
-        s = fminf(MAP_W / w, MAP_H / h);
+        /* 取最接近的 2 的次方：IITC 的範圍大致都在畫面裡，圖磚也能 1:1 顯示 */
+        s = exp2f(roundf(log2f(fminf(MAP_W / w, MAP_H / h))));
     }
     s_scale = fmaxf(SCALE_MIN, fminf(SCALE_MAX, s));
     s_off_x = MAP_W / 2.0f - s_scale * (s_map->min_x + s_map->max_x) / 2.0f;
@@ -201,6 +205,94 @@ static void draw_portals(lv_layer_t *layer, const lv_area_t *a)
     }
 }
 
+/* ---------- 底圖 ---------- */
+
+static void draw_tile(lv_layer_t *layer, const lv_image_dsc_t *img, int32_t x, int32_t y, double scale)
+{
+    lv_draw_image_dsc_t dsc;
+    lv_draw_image_dsc_init(&dsc);
+    dsc.src = img;
+    const int32_t s = (int32_t)lround(scale * LV_SCALE_NONE);
+    if (s != LV_SCALE_NONE) {
+        dsc.scale_x = s;
+        dsc.scale_y = s;
+        dsc.pivot.x = 0;
+        dsc.pivot.y = 0;
+    }
+    const lv_area_t area = {x, y, x + TILES_PX - 1, y + TILES_PX - 1};
+    lv_draw_image(layer, &dsc, &area);
+}
+
+static void draw_tiles(lv_layer_t *layer, const lv_area_t *a)
+{
+    int zmin, zmax;
+    if (!tiles_zoom_range(&zmin, &zmax)) return;
+    tiles_frame_begin();
+
+    /* 圖磚的縮放等級：檢視比例 2^k 對應 IITC 縮放等級 + k；超過來源上限時把上限那一級放大 */
+    const int z = s_map->zoom;
+    int tz = z + (int)lroundf(log2f(s_scale));
+    if (tz > zmax) tz = zmax;
+    if (tz < zmin) tz = zmin;
+    if (tz < 0 || tz > 22) return;
+    const double scale = s_scale * ldexp(1.0, z - tz);  /* 圖磚像素 → 螢幕像素 */
+    const double unit = TILES_PX * scale;                /* 一張圖磚在螢幕上的邊長 */
+    if (unit < 32) return;
+    /* 世界原點（左上角）在地圖物件裡的螢幕座標 */
+    const double ox = s_off_x - s_scale * s_map->center_x;
+    const double oy = s_off_y - s_scale * s_map->center_y;
+
+    const int n = 1 << tz;
+    int tx0 = (int)floor(-ox / unit), tx1 = (int)floor((MAP_W - 1 - ox) / unit);
+    int ty0 = (int)floor(-oy / unit), ty1 = (int)floor((MAP_H - 1 - oy) / unit);
+    if (tx0 < 0) tx0 = 0;
+    if (ty0 < 0) ty0 = 0;
+    if (tx1 > n - 1) tx1 = n - 1;
+    if (ty1 > n - 1) ty1 = n - 1;
+    if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 24) return;
+
+    /* 從畫面中心往外排下載順序：先抓中間的 */
+    const double cx = (MAP_W / 2.0 - ox) / unit, cy = (MAP_H / 2.0 - oy) / unit;
+    struct { int x, y; double d; } order[24];
+    int count = 0;
+    for (int ty = ty0; ty <= ty1; ty++) {
+        for (int tx = tx0; tx <= tx1; tx++) {
+            const double dx = tx + 0.5 - cx, dy = ty + 0.5 - cy;
+            int i = count++;
+            for (; i > 0 && order[i - 1].d > dx * dx + dy * dy; i--) order[i] = order[i - 1];
+            order[i].x = tx;
+            order[i].y = ty;
+            order[i].d = dx * dx + dy * dy;
+        }
+    }
+
+    const lv_area_t clip = layer->_clip_area;
+    for (int i = 0; i < count; i++) {
+        const int tx = order[i].x, ty = order[i].y;
+        const int32_t x = a->x1 + (int32_t)lround(ox + tx * unit);
+        const int32_t y = a->y1 + (int32_t)lround(oy + ty * unit);
+        const lv_image_dsc_t *img = tiles_get(tz, tx, ty, true);
+        if (img) {
+            draw_tile(layer, img, x, y, scale);
+            continue;
+        }
+        /* 還沒下載好：先把上一級的圖磚放大兩倍頂著（縮放時比較不會整片空白） */
+        if (tz <= zmin) continue;
+        const lv_image_dsc_t *parent = tiles_get(tz - 1, tx >> 1, ty >> 1, false);
+        if (!parent) continue;
+        const int32_t w = (int32_t)lround(unit);
+        const lv_area_t cell = {x, y, x + w - 1, y + w - 1};
+        const lv_area_t cell_clip = {LV_MAX(clip.x1, cell.x1), LV_MAX(clip.y1, cell.y1),
+                                     LV_MIN(clip.x2, cell.x2), LV_MIN(clip.y2, cell.y2)};
+        if (cell_clip.x1 > cell_clip.x2 || cell_clip.y1 > cell_clip.y2) continue;
+        layer->_clip_area = cell_clip;
+        const int32_t px = a->x1 + (int32_t)lround(ox + (tx >> 1) * 2 * unit);
+        const int32_t py = a->y1 + (int32_t)lround(oy + (ty >> 1) * 2 * unit);
+        draw_tile(layer, parent, px, py, scale * 2);
+        layer->_clip_area = clip;
+    }
+}
+
 static void map_draw_cb(lv_event_t *e)
 {
     if (!s_map) return;
@@ -209,7 +301,8 @@ static void map_draw_cb(lv_event_t *e)
     lv_area_t a;
     lv_obj_get_coords(obj, &a);
 
-    /* 順序同 IITC：field 在最下面，再來 link，portal 在最上面 */
+    /* 順序同 IITC：底圖、field、link，portal 在最上面 */
+    draw_tiles(layer, &a);
     draw_fields(layer, &a);
     draw_links(layer, &a);
     draw_portals(layer, &a);
@@ -517,6 +610,17 @@ void ui_create(void)
     lv_obj_center(s_empty_label);
     lv_label_set_text(s_empty_label, "Starting Wi-Fi...");
 
+    /* 底圖出處（CARTO、OpenStreetMap 等的授權要求標示） */
+    s_attr_label = lv_label_create(s_map_obj);
+    lv_obj_set_style_text_font(s_attr_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_attr_label, lv_color_hex(COLOR_TEXT), 0);
+    lv_obj_set_style_bg_color(s_attr_label, lv_color_hex(COLOR_BG), 0);
+    lv_obj_set_style_bg_opa(s_attr_label, LV_OPA_60, 0);
+    lv_obj_set_style_pad_hor(s_attr_label, 4, 0);
+    lv_obj_align(s_attr_label, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+    lv_label_set_text(s_attr_label, "");
+    lv_obj_add_flag(s_attr_label, LV_OBJ_FLAG_HIDDEN);
+
     make_button(s_map_obj, LV_SYMBOL_PLUS, zoom_in_cb, -144);
     make_button(s_map_obj, LV_SYMBOL_MINUS, zoom_out_cb, -78);
     make_button(s_map_obj, LV_SYMBOL_HOME, zoom_fit_cb, -12);
@@ -564,6 +668,9 @@ void ui_create(void)
 
 void ui_set_map(model_map_t *m)
 {
+    tiles_set_source(&m->tiles, &m->tiles_fallback);
+    char attr[sizeof(m->tiles.attr)];
+    tiles_attribution(attr, sizeof(attr));
     model_map_t *old = NULL;
     if (lvgl_port_lock(0)) {
         old = s_map;
@@ -577,6 +684,7 @@ void ui_set_map(model_map_t *m)
             s_selected[sizeof(s_selected) - 1] = '\0';
         }
         lv_obj_add_flag(s_empty_label, LV_OBJ_FLAG_HIDDEN);
+        ui_set_attribution(attr);
         if (!lv_obj_has_flag(s_panel, LV_OBJ_FLAG_HIDDEN)) panel_show();
         lv_obj_invalidate(s_map_obj);
         status_timer_cb(NULL);
@@ -585,6 +693,22 @@ void ui_set_map(model_map_t *m)
         old = m;
     }
     model_free_map(old);
+}
+
+void ui_set_attribution(const char *text)
+{
+    if (!s_attr_label) return;
+    if (text[0]) {
+        lv_label_set_text(s_attr_label, text);
+        lv_obj_remove_flag(s_attr_label, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_attr_label, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void ui_map_changed(void)
+{
+    if (s_map_obj) lv_obj_invalidate(s_map_obj);
 }
 
 void ui_set_portal(model_portal_detail_t *d)

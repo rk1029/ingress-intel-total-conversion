@@ -1,13 +1,17 @@
 // @author         rk1029
 // @name           ESP32 display
 // @category       Misc
-// @version        0.1.0
+// @version        0.2.0
 // @description    Send the portals, links and fields of the current view to an ESP32-S3-Touch-LCD-7 on the local network (see esp32-display/README.md).
 
 /* exported setup, changelog --eslint */
-/* global IITC -- eslint */
+/* global IITC, L -- eslint */
 
 var changelog = [
+  {
+    version: '0.2.0',
+    changes: ['Send the base map to the device; Google base maps show as CartoDB Dark Matter there, and Esri Dark Gray when CARTO fails'],
+  },
   {
     version: '0.1.0',
     changes: ['Initial release'],
@@ -25,6 +29,18 @@ self.MAX_PORTALS = 3000;
 self.MAX_LINKS = 3000;
 self.MAX_FIELDS = 2000;
 self.MAX_TITLE = 64;
+
+// shown on the device when the IITC base map is not a plain tile layer (Google maps, Bing...):
+// IITC's own layer of this name, which carries the CARTO key set on IITC's API keys page
+self.FALLBACK_LAYER_NAME = 'CartoDB Dark Matter';
+// the device switches to this one when the base map answers with an HTTP error, e.g. when the CARTO key
+// is over its monthly quota; it needs no key
+self.ESRI_DARK_TILES = {
+  url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
+  min: 0,
+  max: 16,
+  attr: '(c) Esri, HERE, Garmin, OpenStreetMap contributors',
+};
 
 // a moving map fires mapDataRefreshEnd often: send at most once in this many ms
 self.SEND_DELAY = 1000;
@@ -74,6 +90,67 @@ const boxHit = function (box, lats, lngs) {
   const minLng = Math.min(...lngs);
   const maxLng = Math.max(...lngs);
   return maxLat >= box.s && minLat <= box.n && maxLng >= box.w && minLng <= box.e;
+};
+
+/**
+ * Whether the device can fetch the tiles of a layer by itself: a plain L.TileLayer with 256 px
+ * tiles in the usual XYZ scheme. Google maps (GoogleMutant) and layers that build their URLs in code are not.
+ *
+ * @param {L.Layer} layer
+ * @returns {boolean}
+ */
+self.isPlainTileLayer = function (layer) {
+  if (!(layer instanceof L.TileLayer) || layer.getTileUrl !== L.TileLayer.prototype.getTileUrl) return false;
+  const o = layer.options;
+  return typeof layer._url === 'string' && /^https?:\/\//i.test(layer._url) && (o.tileSize || 256) === 256 && !o.zoomOffset && !o.tms && !o.zoomReverse;
+};
+
+/**
+ * Attribution of a layer as plain ASCII-friendly text (the device font has no "©").
+ *
+ * @param {string} html
+ * @returns {string}
+ */
+const plainAttribution = function (html) {
+  const div = document.createElement('div');
+  div.innerHTML = html || '';
+  return div.textContent.replace(/©/g, '(c)').replace(/\s+/g, ' ').trim().slice(0, 120);
+};
+
+/**
+ * The tile source for the device: the current IITC base map when the device can fetch it,
+ * otherwise CartoDB Dark Matter; with Esri Dark Gray as the fallback for both.
+ *
+ * @returns {{url: string, min: number, max: number, attr: string, fallback: Object}}
+ */
+self.tileSource = function () {
+  const entries = (window.layerChooser && window.layerChooser._layers) || [];
+  const active = entries.find((d) => !d.overlay && window.map.hasLayer(d.layer));
+  let layer = active && self.isPlainTileLayer(active.layer) ? active.layer : null;
+  if (!layer) {
+    // IITC's own CartoDB layer carries the API key set in IITC's options
+    const dark = entries.find((d) => d.name === self.FALLBACK_LAYER_NAME);
+    if (dark && self.isPlainTileLayer(dark.layer)) layer = dark.layer;
+  }
+  if (!layer) return Object.assign({}, self.ESRI_DARK_TILES);
+
+  const o = layer.options;
+  const subdomains = typeof o.subdomains === 'string' ? o.subdomains.split('') : o.subdomains || ['a'];
+  // fill in the layer's own placeholders ({theme}, API keys...) and the subdomain; the device fills in {z} {x} {y}
+  const url = layer._url.replace(/\{ *([\w-]+) *\}/g, (match, key) => {
+    if (key === 's') return subdomains[0] || 'a';
+    if (['x', 'y', 'z', '-y', 'r'].includes(key)) return '{' + key + '}';
+    const value = o[key];
+    return value === undefined || typeof value === 'function' ? match : String(value);
+  });
+  const source = {
+    url: url,
+    min: o.minNativeZoom !== undefined ? o.minNativeZoom : o.minZoom || 0,
+    max: o.maxNativeZoom !== undefined ? o.maxNativeZoom : o.maxZoom !== undefined && o.maxZoom !== Infinity ? o.maxZoom : 18,
+    attr: plainAttribution(o.attribution),
+  };
+  if (source.url !== self.ESRI_DARK_TILES.url) source.fallback = self.ESRI_DARK_TILES;
+  return source;
 };
 
 /**
@@ -134,6 +211,7 @@ self.buildMapPayload = function () {
       w: Math.round(view.getWest() * 1e6),
     },
     selected: window.selectedPortal || '',
+    tiles: self.tileSource(),
     portals: portals,
     links: links,
     fields: fields,
@@ -301,4 +379,5 @@ var setup = function () {
 
   IITC.hooks.on('mapDataRefreshEnd', self.scheduleSend);
   IITC.hooks.on('portalDetailsUpdated', self.onPortalDetailsUpdated);
+  IITC.hooks.on('baseLayerChanged', self.scheduleSend);
 };

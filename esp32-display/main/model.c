@@ -82,6 +82,21 @@ static size_t clamp_count(const cJSON *arr, size_t max)
     return n < 0 ? 0 : ((size_t)n > max ? max : (size_t)n);
 }
 
+static void parse_tile_source(const cJSON *obj, tiles_source_t *src)
+{
+    memset(src, 0, sizeof(*src));
+    if (!cJSON_IsObject(obj)) return;
+    const char *url = str_of(obj, "url");
+    if (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0) return;
+    copy_str(src->url, sizeof(src->url), url);
+    copy_str(src->attr, sizeof(src->attr), str_of(obj, "attr"));
+    src->min_zoom = num_of(obj, "min");
+    src->max_zoom = cJSON_GetObjectItemCaseSensitive(obj, "max") ? num_of(obj, "max") : 18;
+    if (src->min_zoom < 0) src->min_zoom = 0;
+    if (src->max_zoom > 22) src->max_zoom = 22;
+    if (src->max_zoom < src->min_zoom) src->max_zoom = src->min_zoom;
+}
+
 static bool check_version(const cJSON *root, const char **err)
 {
     if (!cJSON_IsObject(root)) {
@@ -121,12 +136,15 @@ model_map_t *model_parse_map(const char *json, size_t len, const char **err)
 
     double cx, cy;
     geo_world_px(m->lat_e6, m->lng_e6, m->zoom, &cx, &cy);
-    const geo_pt_t nw = geo_project(num_of(view, "n"), num_of(view, "w"), cx, cy, m->zoom);
-    const geo_pt_t se = geo_project(num_of(view, "s"), num_of(view, "e"), cx, cy, m->zoom);
-    m->min_x = nw.x;
-    m->min_y = nw.y;
-    m->max_x = se.x;
-    m->max_y = se.y;
+    m->center_x = cx;
+    m->center_y = cy;
+
+    /* 選填：舊版 plugin 沒有 tiles，就不畫底圖 */
+    const cJSON *tiles = cJSON_GetObjectItemCaseSensitive(root, "tiles");
+    if (cJSON_IsObject(tiles)) {
+        parse_tile_source(tiles, &m->tiles);
+        parse_tile_source(cJSON_GetObjectItemCaseSensitive(tiles, "fallback"), &m->tiles_fallback);
+    }
 
     const cJSON *portals = cJSON_GetObjectItemCaseSensitive(root, "portals");
     const size_t np = clamp_count(portals, MODEL_MAX_PORTALS);

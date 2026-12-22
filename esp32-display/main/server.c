@@ -8,7 +8,10 @@
 #include "esp_https_server.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_lvgl_port.h"
+#include "board.h"
 #include "model.h"
+#include "tiles.h"
 #include "ui.h"
 
 static const char *TAG = "server";
@@ -130,16 +133,80 @@ static esp_err_t portal_post_handler(httpd_req_t *req)
 
 static esp_err_t status_handler(httpd_req_t *req)
 {
-    char buf[200];
+    char buf[260];
     const int64_t now = esp_timer_get_time() / 1000;
+    unsigned tiles_cached, tiles_loaded, tiles_failed;
+    tiles_stats(&tiles_cached, &tiles_loaded, &tiles_failed);
     snprintf(buf, sizeof(buf),
-             "{\"v\":%d,\"maps\":%u,\"portals\":%u,\"lastAgoMs\":%lld,\"freePsram\":%u,\"freeInternal\":%u}",
+             "{\"v\":%d,\"maps\":%u,\"portals\":%u,\"lastAgoMs\":%lld,\"freePsram\":%u,\"freeInternal\":%u,"
+             "\"tiles\":{\"cached\":%u,\"loaded\":%u,\"failed\":%u}}",
              MODEL_PROTOCOL_VERSION, s_map_count, s_portal_count, s_last_ms < 0 ? -1LL : (long long)(now - s_last_ms),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), tiles_cached, tiles_loaded, tiles_failed);
     add_cors(req);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
+}
+
+/*
+ * GET /api/screenshot：目前畫面的 BMP（RGB565 BI_BITFIELDS、由上而下），約 750 KB。
+ * 拿 LVGL 鎖把 framebuffer 複製到 PSRAM，再放開鎖慢慢送，不卡住畫面。
+ */
+static esp_err_t screenshot_handler(httpd_req_t *req)
+{
+    const size_t w = BOARD_LCD_H_RES, h = BOARD_LCD_V_RES, size = w * h * 2;
+    uint16_t *copy = heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    if (!copy) {
+        return send_error(req, "500 Internal Server Error", "out of memory");
+    }
+    bool ok = false;
+    if (lvgl_port_lock(1000)) {
+        const uint16_t *fb = board_screen_fb();
+        if (fb) {
+            memcpy(copy, fb, size);
+            ok = true;
+        }
+        lvgl_port_unlock();
+    }
+    if (!ok) {
+        free(copy);
+        return send_error(req, "503 Service Unavailable", "framebuffer busy");
+    }
+
+    uint8_t hdr[66] = {0};
+    const uint32_t off = sizeof(hdr), file = off + size;
+    const int32_t neg_h = -(int32_t)h;
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    memcpy(&hdr[2], &file, 4);
+    memcpy(&hdr[10], &off, 4);
+    const uint32_t dib = 40, comp = 3, img = size, mask_r = 0xF800, mask_g = 0x07E0, mask_b = 0x001F;
+    const uint16_t planes = 1, bpp = 16;
+    const uint32_t w32 = w;
+    memcpy(&hdr[14], &dib, 4);
+    memcpy(&hdr[18], &w32, 4);
+    memcpy(&hdr[22], &neg_h, 4);
+    memcpy(&hdr[26], &planes, 2);
+    memcpy(&hdr[28], &bpp, 2);
+    memcpy(&hdr[30], &comp, 4);
+    memcpy(&hdr[34], &img, 4);
+    memcpy(&hdr[54], &mask_r, 4);
+    memcpy(&hdr[58], &mask_g, 4);
+    memcpy(&hdr[62], &mask_b, 4);
+
+    add_cors(req);
+    httpd_resp_set_type(req, "image/bmp");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_send_chunk(req, (const char *)hdr, sizeof(hdr));
+    const size_t chunk = w * 2 * 20; /* 一次 20 行 */
+    for (size_t pos = 0; err == ESP_OK && pos < size; pos += chunk) {
+        err = httpd_resp_send_chunk(req, (const char *)copy + pos, size - pos < chunk ? size - pos : chunk);
+    }
+    if (err == ESP_OK) {
+        err = httpd_resp_send_chunk(req, NULL, 0);
+    }
+    free(copy);
+    return err;
 }
 
 static esp_err_t index_handler(httpd_req_t *req)
@@ -164,6 +231,7 @@ static void register_handlers(httpd_handle_t h)
         {.uri = "/api/map", .method = HTTP_POST, .handler = map_post_handler},
         {.uri = "/api/portal", .method = HTTP_POST, .handler = portal_post_handler},
         {.uri = "/api/status", .method = HTTP_GET, .handler = status_handler},
+        {.uri = "/api/screenshot", .method = HTTP_GET, .handler = screenshot_handler},
         {.uri = "/api/*", .method = HTTP_OPTIONS, .handler = options_handler},
         {.uri = "/", .method = HTTP_GET, .handler = index_handler},
     };

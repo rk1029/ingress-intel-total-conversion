@@ -29,6 +29,12 @@ esp_err_t board_init(lv_display_t **out_disp, lv_indev_t **out_touch);
  */
 void board_lcd_resync(void);
 
+/**
+ * 目前顯示在螢幕上的 framebuffer（RGB565，BOARD_LCD_H_RES × BOARD_LCD_V_RES）。
+ * 呼叫端要持有 LVGL 鎖（lvgl_port_lock），避免讀到畫到一半的畫面。
+ */
+const uint16_t *board_screen_fb(void);
+
 /** 背光開關（經 CH422G EXIO2）。 */
 esp_err_t board_set_backlight(bool on);
 

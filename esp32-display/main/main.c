@@ -13,6 +13,7 @@
 #include "model.h"
 #include "nvs_flash.h"
 #include "server.h"
+#include "tiles.h"
 #include "ui.h"
 #include "wifi.h"
 
@@ -51,6 +52,7 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(120));
     ESP_ERROR_CHECK(board_set_backlight(true));
 
+    tiles_init();
     server_start();
 
     ESP_LOGI(TAG, "IITC display ready; internal RAM free %u KB (largest %u KB), PSRAM free %u KB",
