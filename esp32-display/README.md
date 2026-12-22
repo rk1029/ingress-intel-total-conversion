@@ -3,6 +3,8 @@
 把 IITC 目前畫面上的 Portal、Link、Field 顯示在 Waveshare **ESP32-S3-Touch-LCD-7**
 （ESP32-S3N16R8：16 MB Flash、8 MB PSRAM，7 吋 800×480 觸控螢幕）上。
 
+安裝 plugin 和日常使用的步驟請看 **[USAGE.md](USAGE.md)**；這份 README 是給要編譯、修改韌體的人看的。
+
 ## 架構
 
 IITC 是在 `intel.ingress.com` 網頁裡執行的 userscript，需要 Google 登入和完整的瀏覽器，沒辦法直接在 ESP32 上執行。
