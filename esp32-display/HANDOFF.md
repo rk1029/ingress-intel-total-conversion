@@ -33,7 +33,7 @@ IITC（瀏覽器／IITC Mobile）
 | `main/main.c` | 開機順序：NVS → board → 字型 → UI → Wi-Fi（拿 LVGL 鎖，避免寫 Flash 時讀字型）→ 背光 → server |
 | `main/wifi.c` | STA 連線，帳密來自 Kconfig；mDNS `iitc-display.local` |
 | `main/server.c` | HTTPS 443 + HTTP 80，CORS 和 `Access-Control-Allow-Private-Network`；body 讀進 PSRAM（上限 1 MB）；在 Core 0 執行 |
-| `main/model.c/.h` | cJSON（hook 到 PSRAM）解析；座標在解析時就投影成「相對 IITC 中心的像素」，用 float 存 |
+| `main/model.c/.h` | 地圖用自己寫的串流解析器直接讀進 model（cJSON 的樹太大，見下面）；Portal 詳細資料用 cJSON（hook 到 PSRAM）。座標在解析時就投影成「相對 IITC 中心的像素」，用 float 存 |
 | `main/geo.c/.h` | Web Mercator；Cohen–Sutherland 裁線、Sutherland–Hodgman 裁三角形（避免 LVGL 整數座標溢位） |
 | `main/ui.c/.h` | 狀態列、地圖（`LV_EVENT_DRAW_MAIN` 自己畫）、縮放按鈕、Portal 資訊面板；拖曳快取、Field／Link 光柵化、效能測試 |
 | `main/tiles.c/.h` | 底圖圖磚下載、解碼、LRU 快取（16 張，PSRAM）；主要來源失敗時改用備用來源 |
@@ -89,6 +89,9 @@ IITC（瀏覽器／IITC Mobile）
   - 拖曳快取一開始不更新，窄條會隨拖曳距離越變越寬，越拖越慢；改成每次移動都把窄條畫進快取（環形，不搬資料）。
   - `memmove` 遇到重疊的區域時，在 PSRAM 上非常慢。
   - 圖磚下載任務不能拿 LVGL 的鎖（重畫要好幾秒時會逾時，之後就不再要求新圖磚），改成設旗標、由 UI 的計時器處理。
+  - 地圖不能用 cJSON 解析：每個數字一個節點，200 KB 的地圖要 1.3 MB 以上，收到新地圖時舊地圖和圖磚快取還在，
+    實測配置失敗後回「invalid JSON」，IITC 移到 Link／Field 多的地方時板子就不更新。
+  - plugin 要相容沒有 `IITC.hooks` 的 IITC 正式版（退回 `window.addHook`），不然只能手動送。
   - 用 `GET /api/perf` 看真實拖曳時的數字，比 `GET /api/bench` 的模擬可靠（模擬每幀只拖 4 像素）。
 
 ## 7. 建置環境備註

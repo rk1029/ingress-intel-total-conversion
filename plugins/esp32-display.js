@@ -1,13 +1,17 @@
 // @author         rk1029
 // @name           ESP32 display
 // @category       Misc
-// @version        0.2.0
+// @version        0.2.1
 // @description    Send the portals, links and fields of the current view to an ESP32-S3-Touch-LCD-7 on the local network (see esp32-display/README.md).
 
 /* exported setup, changelog --eslint */
 /* global IITC, L -- eslint */
 
 var changelog = [
+  {
+    version: '0.2.1',
+    changes: ['Send after every map refresh also on IITC releases without IITC.hooks'],
+  },
   {
     version: '0.2.0',
     changes: ['Send the base map to the device; Google base maps show as CartoDB Dark Matter there, and Esri Dark Gray when CARTO fails'],
@@ -377,7 +381,12 @@ var setup = function () {
     action: self.showDialog,
   });
 
-  IITC.hooks.on('mapDataRefreshEnd', self.scheduleSend);
-  IITC.hooks.on('portalDetailsUpdated', self.onPortalDetailsUpdated);
-  IITC.hooks.on('baseLayerChanged', self.scheduleSend);
+  // IITC.hooks is newer than the IITC releases many people run; fall back to window.addHook there
+  const on = (event, callback) => {
+    if (IITC.hooks && IITC.hooks.on) IITC.hooks.on(event, callback);
+    else window.addHook(event, callback);
+  };
+  on('mapDataRefreshEnd', self.scheduleSend);
+  on('portalDetailsUpdated', self.onPortalDetailsUpdated);
+  on('baseLayerChanged', self.scheduleSend);
 };
