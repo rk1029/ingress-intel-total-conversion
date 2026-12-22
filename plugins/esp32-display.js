@@ -1,0 +1,304 @@
+// @author         rk1029
+// @name           ESP32 display
+// @category       Misc
+// @version        0.1.0
+// @description    Send the portals, links and fields of the current view to an ESP32-S3-Touch-LCD-7 on the local network (see esp32-display/README.md).
+
+/* exported setup, changelog --eslint */
+/* global IITC -- eslint */
+
+var changelog = [
+  {
+    version: '0.1.0',
+    changes: ['Initial release'],
+  },
+];
+
+window.plugin.esp32Display = function () {};
+const self = window.plugin.esp32Display;
+
+self.KEY_SETTINGS = 'plugin-esp32-display';
+self.PROTOCOL_VERSION = 1;
+
+// the firmware reads at most this many entities of each kind (esp32-display/main/model.h)
+self.MAX_PORTALS = 3000;
+self.MAX_LINKS = 3000;
+self.MAX_FIELDS = 2000;
+self.MAX_TITLE = 64;
+
+// a moving map fires mapDataRefreshEnd often: send at most once in this many ms
+self.SEND_DELAY = 1000;
+
+self.settings = {
+  url: '',
+  enabled: true,
+};
+
+self.status = { text: 'not sent yet', ok: null };
+self._timer = null;
+self._busy = false;
+self._pending = false;
+
+self.loadSettings = function () {
+  try {
+    const stored = JSON.parse(localStorage[self.KEY_SETTINGS] || '{}');
+    Object.assign(self.settings, stored);
+  } catch (e) {
+    console.warn('ESP32 display: bad settings in localStorage', e);
+  }
+};
+
+self.saveSettings = function () {
+  localStorage[self.KEY_SETTINGS] = JSON.stringify(self.settings);
+};
+
+/**
+ * Base URL of the device without the trailing slash, or '' when not configured.
+ *
+ * @returns {string}
+ */
+self.baseUrl = function () {
+  let url = (self.settings.url || '').trim();
+  if (!url) return '';
+  if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+  return url.replace(/\/+$/, '');
+};
+
+/**
+ * Whether the segment from (lat1, lng1) to (lat2, lng2) may cross the box. A bounding box test:
+ * it keeps a few segments that pass by a corner, which the device clips away anyway.
+ */
+const boxHit = function (box, lats, lngs) {
+  const minLat = Math.min(...lats);
+  const maxLat = Math.max(...lats);
+  const minLng = Math.min(...lngs);
+  const maxLng = Math.max(...lngs);
+  return maxLat >= box.s && minLat <= box.n && maxLng >= box.w && minLng <= box.e;
+};
+
+/**
+ * Builds the payload for POST /api/map from the entities IITC holds for the current view.
+ *
+ * @returns {Object}
+ */
+self.buildMapPayload = function () {
+  const map = window.map;
+  const center = map.getCenter();
+  const view = map.getBounds();
+  // a little margin, so a short pan on the device does not show an empty edge
+  const padded = view.pad(0.2);
+  const box = {
+    n: Math.round(padded.getNorth() * 1e6),
+    s: Math.round(padded.getSouth() * 1e6),
+    e: Math.round(padded.getEast() * 1e6),
+    w: Math.round(padded.getWest() * 1e6),
+  };
+
+  const portals = [];
+  for (const guid in window.portals) {
+    if (portals.length >= self.MAX_PORTALS) break;
+    const p = window.portals[guid];
+    const d = p.options.data;
+    if (!boxHit(box, [d.latE6], [d.lngE6])) continue;
+    const title = (d.title || '').slice(0, self.MAX_TITLE);
+    portals.push([d.latE6, d.lngE6, p.options.team, d.level || 0, d.health || 0, d.resCount || 0, title, guid]);
+  }
+
+  const links = [];
+  for (const guid in window.links) {
+    if (links.length >= self.MAX_LINKS) break;
+    const l = window.links[guid];
+    const d = l.options.data;
+    if (!boxHit(box, [d.oLatE6, d.dLatE6], [d.oLngE6, d.dLngE6])) continue;
+    links.push([d.oLatE6, d.oLngE6, d.dLatE6, d.dLngE6, l.options.team]);
+  }
+
+  const fields = [];
+  for (const guid in window.fields) {
+    if (fields.length >= self.MAX_FIELDS) break;
+    const f = window.fields[guid];
+    const pts = f.options.data.points;
+    if (!boxHit(box, pts.map((pt) => pt.latE6), pts.map((pt) => pt.lngE6))) continue;
+    fields.push([pts[0].latE6, pts[0].lngE6, pts[1].latE6, pts[1].lngE6, pts[2].latE6, pts[2].lngE6, f.options.team]);
+  }
+
+  return {
+    v: self.PROTOCOL_VERSION,
+    view: {
+      lat: Math.round(center.lat * 1e6),
+      lng: Math.round(center.lng * 1e6),
+      zoom: map.getZoom(),
+      n: Math.round(view.getNorth() * 1e6),
+      s: Math.round(view.getSouth() * 1e6),
+      e: Math.round(view.getEast() * 1e6),
+      w: Math.round(view.getWest() * 1e6),
+    },
+    selected: window.selectedPortal || '',
+    portals: portals,
+    links: links,
+    fields: fields,
+  };
+};
+
+/**
+ * Builds the payload for POST /api/portal from the details of a portal.
+ *
+ * @param {string} guid
+ * @param {Object} details - From IITC.portal.details.get(guid)
+ * @returns {Object}
+ */
+self.buildPortalPayload = function (guid, details) {
+  const portal = window.portals[guid];
+  return {
+    v: self.PROTOCOL_VERSION,
+    guid: guid,
+    title: (details.title || '').slice(0, 128),
+    team: portal ? portal.options.team : window.teamStringToId(details.team),
+    level: details.level || 0,
+    health: details.health || 0,
+    resCount: details.resCount || 0,
+    owner: details.owner || '',
+    latE6: details.latE6,
+    lngE6: details.lngE6,
+    mods: (details.mods || []).map((m) => (m ? [m.name || '', m.rarity || '', m.owner || ''] : null)),
+    resonators: (details.resonators || []).map((r) => (r ? [r.level || 0, r.energy || 0, r.owner || ''] : null)),
+  };
+};
+
+/**
+ * Sends a payload. The body is text/plain, a "simple" request that needs no CORS preflight
+ * (the device answers a preflight anyway, for browsers that ask for local network access).
+ *
+ * @param {string} path
+ * @param {Object} payload
+ * @returns {Promise<void>}
+ */
+self.post = async function (path, payload) {
+  const base = self.baseUrl();
+  if (!base) throw new Error('no device address set');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(base + path, {
+      method: 'POST',
+      mode: 'cors',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+self.setStatus = function (ok, text) {
+  self.status = { ok: ok, text: text, time: new Date() };
+  const el = document.getElementById('esp32-display-status');
+  if (el) el.textContent = self.statusText();
+};
+
+self.statusText = function () {
+  const time = self.status.time ? self.status.time.toLocaleTimeString() + ' ' : '';
+  return time + self.status.text;
+};
+
+self.sendMap = async function () {
+  if (!self.settings.enabled || !self.baseUrl()) return;
+  // only one request at a time; a refresh that ends meanwhile sends once more afterwards
+  if (self._busy) {
+    self._pending = true;
+    return;
+  }
+  self._busy = true;
+  try {
+    const payload = self.buildMapPayload();
+    await self.post('/api/map', payload);
+    self.setStatus(true, 'sent ' + payload.portals.length + ' portals, ' + payload.links.length + ' links, ' + payload.fields.length + ' fields');
+  } catch (e) {
+    self.setStatus(false, 'failed: ' + (e.name === 'AbortError' ? 'timeout' : e.message) + ' (open the address once to accept its certificate)');
+  } finally {
+    self._busy = false;
+    if (self._pending) {
+      self._pending = false;
+      self.scheduleSend();
+    }
+  }
+};
+
+self.scheduleSend = function () {
+  if (self._timer) clearTimeout(self._timer);
+  self._timer = setTimeout(() => {
+    self._timer = null;
+    self.sendMap();
+  }, self.SEND_DELAY);
+};
+
+self.onPortalDetailsUpdated = function (data) {
+  if (!self.settings.enabled || !self.baseUrl()) return;
+  self.post('/api/portal', self.buildPortalPayload(data.guid, data.portalDetails)).catch((e) => {
+    self.setStatus(false, 'portal failed: ' + e.message);
+  });
+};
+
+self.showDialog = function () {
+  const html = `
+    <div id="esp32-display-dialog">
+      <label>Device address<br>
+        <input type="text" id="esp32-display-url" placeholder="https://192.168.1.50" style="width: 95%">
+      </label>
+      <p><label><input type="checkbox" id="esp32-display-enabled"> Send after every map refresh</label></p>
+      <p>Status: <span id="esp32-display-status"></span></p>
+      <p style="font-size: smaller">The device uses a self-signed certificate. Open its address once in this browser
+      (or answer "continue" in IITC Mobile) and accept the certificate, otherwise the browser blocks the requests.</p>
+    </div>`;
+
+  window.dialog({
+    html: html,
+    id: 'plugin-esp32-display',
+    title: 'ESP32 display',
+    width: 'auto',
+    buttons: {
+      'Open device': function () {
+        const base = self.baseUrl();
+        if (base) window.open(base + '/', '_blank');
+      },
+      'Send now': function () {
+        self.sendMap();
+      },
+      OK: function () {
+        $(this).dialog('close');
+      },
+    },
+  });
+
+  const urlInput = document.getElementById('esp32-display-url');
+  const enabledInput = document.getElementById('esp32-display-enabled');
+  urlInput.value = self.settings.url;
+  enabledInput.checked = self.settings.enabled;
+  document.getElementById('esp32-display-status').textContent = self.statusText();
+
+  urlInput.addEventListener('change', () => {
+    self.settings.url = urlInput.value.trim();
+    self.saveSettings();
+    self.scheduleSend();
+  });
+  enabledInput.addEventListener('change', () => {
+    self.settings.enabled = enabledInput.checked;
+    self.saveSettings();
+    if (self.settings.enabled) self.scheduleSend();
+  });
+};
+
+var setup = function () {
+  self.loadSettings();
+
+  IITC.toolbox.addButton({
+    label: 'ESP32 display',
+    title: 'Send the map to an ESP32 touch display',
+    action: self.showDialog,
+  });
+
+  IITC.hooks.on('mapDataRefreshEnd', self.scheduleSend);
+  IITC.hooks.on('portalDetailsUpdated', self.onPortalDetailsUpdated);
+};

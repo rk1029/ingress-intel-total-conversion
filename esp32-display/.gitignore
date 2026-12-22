@@ -1,0 +1,7 @@
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+dependencies.lock
+# 自簽憑證在第一次建置時產生，每台機器各自一份，不要提交私鑰
+main/certs/

@@ -1,0 +1,216 @@
+#include "server.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "esp_heap_caps.h"
+#include "esp_http_server.h"
+#include "esp_https_server.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "model.h"
+#include "ui.h"
+
+static const char *TAG = "server";
+
+/* 3000 個 portal 加名稱、3000 條 link、2000 個 field 約 400 KB，留一倍餘裕 */
+#define MAX_BODY (1024 * 1024)
+
+extern const char servercert_pem_start[] asm("_binary_servercert_pem_start");
+extern const char servercert_pem_end[] asm("_binary_servercert_pem_end");
+extern const char prvtkey_pem_start[] asm("_binary_prvtkey_pem_start");
+extern const char prvtkey_pem_end[] asm("_binary_prvtkey_pem_end");
+
+static volatile unsigned s_map_count;
+static volatile unsigned s_portal_count;
+static volatile int64_t s_last_ms = -1;
+
+/*
+ * CORS：plugin 從 https://intel.ingress.com 送過來，跨來源。
+ * Access-Control-Allow-Private-Network 給 Chrome 的「公開網站 → 區網裝置」預檢用。
+ */
+static void add_cors(httpd_req_t *req)
+{
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Private-Network", "true");
+    httpd_resp_set_hdr(req, "Access-Control-Max-Age", "600");
+}
+
+static esp_err_t send_error(httpd_req_t *req, const char *status, const char *msg)
+{
+    add_cors(req);
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, msg);
+}
+
+/** 把整個 body 讀進 PSRAM；回傳的緩衝區呼叫端要 free。 */
+static char *read_body(httpd_req_t *req, size_t *out_len, const char **err)
+{
+    const size_t len = req->content_len;
+    if (len == 0) {
+        *err = "empty body";
+        return NULL;
+    }
+    if (len > MAX_BODY) {
+        *err = "body too large";
+        return NULL;
+    }
+    char *buf = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        *err = "out of memory";
+        return NULL;
+    }
+    size_t got = 0;
+    while (got < len) {
+        const int r = httpd_req_recv(req, buf + got, len - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) {
+            free(buf);
+            *err = "receive failed";
+            return NULL;
+        }
+        got += r;
+    }
+    buf[len] = '\0';
+    *out_len = len;
+    return buf;
+}
+
+static esp_err_t options_handler(httpd_req_t *req)
+{
+    add_cors(req);
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static esp_err_t map_post_handler(httpd_req_t *req)
+{
+    const char *err = NULL;
+    size_t len = 0;
+    char *body = read_body(req, &len, &err);
+    if (!body) return send_error(req, "400 Bad Request", err);
+
+    const int64_t t0 = esp_timer_get_time();
+    model_map_t *m = model_parse_map(body, len, &err);
+    free(body);
+    if (!m) return send_error(req, "400 Bad Request", err);
+    ESP_LOGI(TAG, "map parsed in %d ms (%u bytes)", (int)((esp_timer_get_time() - t0) / 1000), (unsigned)len);
+
+    ui_set_map(m); /* UI 接手這份 model */
+    s_map_count++;
+    s_last_ms = esp_timer_get_time() / 1000;
+
+    add_cors(req);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+static esp_err_t portal_post_handler(httpd_req_t *req)
+{
+    const char *err = NULL;
+    size_t len = 0;
+    char *body = read_body(req, &len, &err);
+    if (!body) return send_error(req, "400 Bad Request", err);
+
+    model_portal_detail_t *d = model_parse_portal(body, len, &err);
+    free(body);
+    if (!d) return send_error(req, "400 Bad Request", err);
+
+    ui_set_portal(d);
+    s_portal_count++;
+    s_last_ms = esp_timer_get_time() / 1000;
+
+    add_cors(req);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+static esp_err_t status_handler(httpd_req_t *req)
+{
+    char buf[200];
+    const int64_t now = esp_timer_get_time() / 1000;
+    snprintf(buf, sizeof(buf),
+             "{\"v\":%d,\"maps\":%u,\"portals\":%u,\"lastAgoMs\":%lld,\"freePsram\":%u,\"freeInternal\":%u}",
+             MODEL_PROTOCOL_VERSION, s_map_count, s_portal_count, s_last_ms < 0 ? -1LL : (long long)(now - s_last_ms),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    add_cors(req);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, buf);
+}
+
+static esp_err_t index_handler(httpd_req_t *req)
+{
+    static const char page[] =
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>IITC display</title></head>"
+        "<body style=\"font-family:sans-serif;background:#0e3d4e;color:#ffce00;padding:1em\">"
+        "<h1>IITC display</h1>"
+        "<p>This browser now trusts the display. Go back to IITC: the <b>ESP32 display</b> plugin can send the map.</p>"
+        "<p>這個瀏覽器已經接受顯示器的憑證，回到 IITC 就能用 <b>ESP32 display</b> plugin 傳送地圖。</p>"
+        "<p><a style=\"color:#fff\" href=\"/api/status\">/api/status</a></p>"
+        "</body></html>";
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_send(req, page, sizeof(page) - 1);
+}
+
+static void register_handlers(httpd_handle_t h)
+{
+    static const httpd_uri_t uris[] = {
+        {.uri = "/api/map", .method = HTTP_POST, .handler = map_post_handler},
+        {.uri = "/api/portal", .method = HTTP_POST, .handler = portal_post_handler},
+        {.uri = "/api/status", .method = HTTP_GET, .handler = status_handler},
+        {.uri = "/api/*", .method = HTTP_OPTIONS, .handler = options_handler},
+        {.uri = "/", .method = HTTP_GET, .handler = index_handler},
+    };
+    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
+        httpd_register_uri_handler(h, &uris[i]);
+    }
+}
+
+static void tune(httpd_config_t *c)
+{
+    c->uri_match_fn = httpd_uri_match_wildcard;
+    c->stack_size = 10240;          /* cJSON 解析在這個任務裡做 */
+    c->max_open_sockets = 3;
+    c->lru_purge_enable = true;
+    c->recv_wait_timeout = 15;
+    c->send_wait_timeout = 15;
+    /* Wi-Fi 在 Core 0；HTTP 也放 Core 0，把 Core 1 留給 LVGL 和 LCD 中斷（見 board.c 的說明） */
+    c->core_id = 0;
+}
+
+void server_start(void)
+{
+    httpd_ssl_config_t ssl = HTTPD_SSL_CONFIG_DEFAULT();
+    ssl.servercert = (const uint8_t *)servercert_pem_start;
+    ssl.servercert_len = servercert_pem_end - servercert_pem_start;
+    ssl.prvtkey_pem = (const uint8_t *)prvtkey_pem_start;
+    ssl.prvtkey_len = prvtkey_pem_end - prvtkey_pem_start;
+    tune(&ssl.httpd);
+
+    httpd_handle_t https = NULL;
+    if (httpd_ssl_start(&https, &ssl) == ESP_OK) {
+        register_handlers(https);
+        ESP_LOGI(TAG, "HTTPS server on port %d", ssl.port_secure);
+    } else {
+        ESP_LOGE(TAG, "HTTPS server failed to start");
+    }
+
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    tune(&cfg);
+    cfg.max_open_sockets = 2;
+    /* 兩個 server 的控制埠要錯開：HTTPS 用預設 +1 */
+    cfg.ctrl_port = ESP_HTTPD_DEF_CTRL_PORT + 2;
+    httpd_handle_t http = NULL;
+    if (httpd_start(&http, &cfg) == ESP_OK) {
+        register_handlers(http);
+        ESP_LOGI(TAG, "HTTP server on port %d", cfg.server_port);
+    } else {
+        ESP_LOGE(TAG, "HTTP server failed to start");
+    }
+}

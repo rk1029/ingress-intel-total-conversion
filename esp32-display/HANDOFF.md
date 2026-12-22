@@ -1,0 +1,84 @@
+# 交接：IITC → Waveshare ESP32-S3-Touch-LCD-7
+
+日期：2026-12-22
+狀態：**韌體已編譯成功，plugin 已寫完；兩邊都還沒在實機或瀏覽器上測過。**
+
+使用方式和傳輸協定在 [README.md](README.md)，這份只記錄接手需要知道的事。
+
+## 1. 目標與架構決定
+
+原本的要求是「把 IITC porting 到 ESP32-S3-Touch-LCD-7（ESP32-S3N16R8）」。
+IITC 是在 `intel.ingress.com` 頁面裡執行的 JS userscript，需要 Google 登入、cookie/CSRF、Leaflet 和完整的瀏覽器，ESP32 無法直接執行。
+使用者在下列三個方案中選了 **A**：
+
+| 方案 | 說明 | 結果 |
+|---|---|---|
+| **A. PC／手機轉送** | IITC plugin 把畫面資料用 JSON 推到板子，板子只負責顯示 | ✅ 採用 |
+| B. ESP32 直接連 Intel | 板子帶 sessionid/csrftoken 呼叫 getEntities | ❌ 違反 Niantic ToS、帳號風險高、cookie 會過期 |
+| C. 純畫面鏡像 | 板子只顯示 PC 端擷取的 JPEG | ❌ 不算真正的 port |
+
+框架選 **ESP-IDF + LVGL 9**，與參考專案 [rk1029/diguaqiu-esp32-all](https://github.com/rk1029/diguaqiu-esp32-all)（私人 repo，用 `gh` 才讀得到）相同。
+
+```
+IITC（瀏覽器／IITC Mobile）
+  └ plugins/esp32-display.js ──HTTPS POST /api/map, /api/portal──▶ ESP32：esp_https_server → cJSON → LVGL
+```
+
+## 2. 檔案
+
+| 檔案 | 內容 |
+|---|---|
+| `plugins/esp32-display.js` | IITC plugin：設定對話框（裝置位址存 localStorage）；`mapDataRefreshEnd` 後 1 秒送地圖，`portalDetailsUpdated` 時送 Portal 詳細資料 |
+| `esp32-display/main/board.c/.h` | **原封不動**取自 diguaqiu：I2C、CH422G、ST7262 RGB 時序、GT911、esp_lvgl_port（direct mode + bounce buffer，LVGL 和 LCD 中斷都在 Core 1） |
+| `main/main.c` | 開機順序：NVS → board → 字型 → UI → Wi-Fi（拿 LVGL 鎖，避免寫 Flash 時讀字型）→ 背光 → server |
+| `main/wifi.c` | STA 連線，帳密來自 Kconfig；mDNS `iitc-display.local` |
+| `main/server.c` | HTTPS 443 + HTTP 80，CORS 和 `Access-Control-Allow-Private-Network`；body 讀進 PSRAM（上限 1 MB）；在 Core 0 執行 |
+| `main/model.c/.h` | cJSON（hook 到 PSRAM）解析；座標在解析時就投影成「相對 IITC 中心的像素」，用 float 存 |
+| `main/geo.c/.h` | Web Mercator；Cohen–Sutherland 裁線、Sutherland–Hodgman 裁三角形（避免 LVGL 整數座標溢位） |
+| `main/ui.c/.h` | 狀態列、地圖（`LV_EVENT_DRAW_MAIN` 自己畫）、縮放按鈕、Portal 資訊面板 |
+| `main/font.c/.h` | 從 `font` 分割區 mmap .ttf，用 LVGL Tiny TTF 載入；沒有字型時退回 Montserrat |
+| `main/CMakeLists.txt` | 第一次建置時用 openssl 產生自簽憑證到 `main/certs/`（已 gitignore） |
+| `partitions.csv` | nvs、phy、factory 3 MB、font 0x310000 起 12.9 MB |
+| `sdkconfig.defaults` | 以 diguaqiu 的設定為基礎（PSRAM XIP、cache、Wi-Fi 緩衝放 PSRAM），另外加上 HTTPS server、mbedTLS 放 PSRAM、Tiny TTF |
+
+## 3. 驗證過的
+
+- `idf.py build`（ESP-IDF **v5.4.2**，`C:\Espressif\esp-idf-v5.4.2`）成功，app 大小 0x13af20（約 1.26 MB），分割區剩 59%。
+- `main/` 沒有編譯錯誤。
+- LVGL 9.2 API 已對照 managed_components 的標頭檔：9.2 **沒有** `lv_label_set_recolor`，所以狀態列改用多個各自上色的 label；`lv_draw_triangle_dsc_t` 的欄位是 `bg_color`、`bg_opa`、`p[3]`。
+
+## 4. 還沒驗證的（接手先做）
+
+1. **燒到實機**：螢幕、觸控、Wi-Fi、HTTPS 握手。`idf.py menuconfig` 填 Wi-Fi 後執行 `idf.py flash monitor`。
+2. **plugin lint**：這台電腦沒有 Node.js，`npx eslint plugins/esp32-display.js` 沒跑過。只依 `.prettierrc`（printWidth 160）手動對齊過格式。
+3. **plugin 實際送資料**：確認 Chrome 接受自簽憑證之後 `fetch` 能成功；也要確認 Chrome「Local Network Access」權限提示的行為。IITC Mobile 的 `IITC_WebViewClient.onReceivedSslError` 會跳出對話框，理論上按 continue 就能用。
+4. **效能**：大量 Link／Field（數千個）時，拖曳的幀率和 JSON 解析時間。server log 有 `map parsed in N ms`。
+5. **記憶體**：開機 log 會印出內部 RAM 和 PSRAM 剩餘量；HTTPS 握手時注意內部 RAM。`GET /api/status` 也看得到。
+6. **Tiny TTF**：用 OFL 授權的 TrueType 中文字型測試，例如有 glyf 外框的字型。CFF 的 .otf 不支援，`font.c` 會檢查並拒絕。
+
+## 5. 已知問題與風險
+
+- **自簽憑證的使用體驗**：每個瀏覽器都要先打開一次 `https://<IP>/` 接受憑證。另一個做法是讓板子用使用者自己的 CA 簽發的憑證。
+- **Chrome 的區網存取限制**仍在演進：目前送 `text/plain` 避開預檢，server 也回應 OPTIONS 和 `Access-Control-Allow-Private-Network`。
+- 不處理跨換日線的 Link／Field。
+- 拖曳時每一幀都重畫整個地圖，元素多時可能變慢。可以改成拖曳中只畫 Link／Portal，或改用 canvas 快取。
+- Wi-Fi 帳密在編譯時固定。可以參考 diguaqiu 的 `net.c`（NVS 儲存、掃描、螢幕鍵盤）改成在板子上設定。
+- 在板子上點 Portal 不會回傳給 IITC，資料只有 IITC → 板子單向。
+- 沒有底圖（地圖圖磚）。
+
+## 6. 可能的下一步
+
+- 在板子上設定 Wi-Fi（移植 diguaqiu 的 `net.c` 和 `ui_settings`）。
+- 板子 → IITC 雙向：plugin 輪詢 `GET /api/events`，在板子上點 Portal 時，IITC 跟著選取。
+- 縮放到一定程度時顯示 Portal 名稱。
+- 底圖：板子自己抓 OSM 圖磚，或由 plugin 一起送。
+
+## 7. 建置環境備註
+
+- 這台機器（D: 槽、Windows）完整建置 **大約 90 分鐘**，其中大部分是 LVGL 和 mbedTLS。之後只改 `main/` 的話很快。
+- `idf_component.yml` 限制 `idf >=5.3,<6.0`。IDF 6 拿掉了內建的 `json` 元件，要改用 `espressif/cjson`。
+- `sdkconfig`、`build/`、`managed_components/`、`main/certs/` 都沒有提交。`sdkconfig` 裡會有 Wi-Fi 密碼。
+
+## 8. 版本
+
+依 `CLAUDE.md` 的規則，新 plugin 從 `0.1.0` 開始，有 changelog。core 和 mobile 沒有修改，所以不需要升版。

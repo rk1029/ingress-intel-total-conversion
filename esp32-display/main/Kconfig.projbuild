@@ -1,0 +1,26 @@
+menu "IITC display"
+
+    config IITC_WIFI_SSID
+        string "Wi-Fi SSID"
+        default ""
+        help
+            要連的 Wi-Fi 名稱。電腦或手機上跑 IITC 的裝置要在同一個區網。
+
+    config IITC_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+        help
+            Wi-Fi 密碼；開放網路留空。
+
+    config IITC_HOSTNAME
+        string "mDNS hostname"
+        default "iitc-display"
+        help
+            區網上的名字，可用 https://<hostname>.local 連線（Android 不一定支援 .local）。
+
+    config IITC_FONT_SIZE
+        int "Font size for portal names (TrueType)"
+        range 12 40
+        default 18
+
+endmenu
