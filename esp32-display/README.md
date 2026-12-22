@@ -13,7 +13,7 @@ IITC 是在 `intel.ingress.com` 網頁裡執行的 userscript，需要 Google �
 ```
 ┌──────────────── 電腦／手機 ────────────────┐         區網 HTTPS          ┌──── ESP32-S3-Touch-LCD-7 ────┐
 │ intel.ingress.com + IITC                    │  POST /api/map    (JSON)    │ esp_https_server              │
-│   └ plugin「ESP32 display」                 │ ──────────────────────────▶ │   → cJSON 解析（PSRAM）        │
+│   └ plugin「ESP32 display」                 │ ──────────────────────────▶ │   → 串流解析進 PSRAM           │
 │     (plugins/esp32-display.js)              │  POST /api/portal (JSON)    │   → LVGL 9 地圖、觸控、資訊面板 │
 └─────────────────────────────────────────────┘                             └───────────────────────────────┘
 ```
@@ -22,6 +22,8 @@ IITC 是在 `intel.ingress.com` 網頁裡執行的 userscript，需要 Google �
 - IITC 每次重新整理地圖後，plugin 把可視範圍（外加 20%）的 Portal、Link、Field 送到板子。
 - 在 IITC 點選 Portal 後，plugin 送出詳細資料（Mod、共振器、擁有者），板子自動打開資訊面板。
 - 底圖：plugin 一起送出 IITC 目前底圖的圖磚網址，板子自己透過 Wi-Fi 下載圖磚（見下面的「底圖」）。
+- 地圖資料（`main/model.c`）用自己寫的串流解析器，直接從原文讀進地圖結構：用 cJSON 先建整棵樹的話，
+  Link／Field 多的地圖（約 200 KB）要 1 MB 以上的 PSRAM，會配置失敗。Portal 詳細資料很小，仍然用 cJSON。
 
 板級程式（`main/board.c`：RGB 時序、CH422G、GT911、防閃爍設定）取自
 [rk1029/diguaqiu-esp32-all](https://github.com/rk1029/diguaqiu-esp32-all)。
@@ -82,7 +84,12 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 
 ## 在 IITC 裡設定
 
-1. 安裝 `ESP32 display` plugin（`plugins/esp32-display.js`，用 `./build.py local` 建置後在 `build/local/plugins/` 裡）。
+詳細步驟（各種安裝方式、常見問題）見 [USAGE.md](USAGE.md)，這裡只列重點。
+
+1. 安裝 `ESP32 display` plugin。只建置這一個 plugin 不需要 `npm install`：
+   `python3 build_plugin.py --out-dir build/local/plugins local plugins/esp32-display.js`（在專案根目錄執行，
+   要先建立 `build/local/plugins`），產生 `build/local/plugins/esp32-display.user.js`。
+   IITC 正式版沒有 `IITC.hooks`，plugin 要 0.2.1 以後才會自動傳送。
 2. 板子連上 Wi-Fi 後，畫面上方會顯示 `https://<IP>`。
 3. **在跑 IITC 的同一個瀏覽器** 開一次 `https://<IP>/`，接受自簽憑證的警告（Chrome：進階 → 繼續前往）。
    IITC Mobile 會在第一次送資料時跳出「SSL Certificate Error」，按 continue。
@@ -99,8 +106,10 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
   網址取自 IITC 自己的 CartoDB 圖層，所以會帶上 IITC「API keys」頁面設定的 CARTO 金鑰。
 - 底圖回 HTTP 錯誤時（例如 CARTO 金鑰的每月額度用完時回 429），板子整張地圖改用
   **Esri World Dark Gray Base**（不需要金鑰），直到 plugin 送來不同的底圖或重開機。
-- 圖磚是 256×256 的 PNG 或 JPEG，下載後解碼成 RGB565，快取 16 張在 PSRAM。
-  CartoDB 每次回應都關閉連線，每張圖磚都要重新做 TLS 握手，大約 0.6 秒；一個畫面約 12 張，第一次大約 8 秒。
+- 圖磚是 256×256 的 PNG 或 JPEG，下載後解碼成 RGB565，快取 16 張在 PSRAM。一個畫面約 12 張。
+- 同一個主機會沿用同一條連線（keep-alive）。Esri 會保留連線，每張約 0.1 秒下載加 0.05 秒解碼；
+  CartoDB 每次回應都關閉連線，每張都要重新做 TLS 握手，大約 0.6 秒，第一次載滿一個畫面約 8 秒。
+- 縮放超過底圖的最大等級時（Esri 只到 z16），用最大等級的圖磚放大顯示，會比較模糊。
 - 右下角顯示底圖出處，這是 CARTO、OpenStreetMap、Esri 的使用條件。
 
 ## 傳輸協定（v1）
@@ -172,11 +181,16 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 - **Field 和 Link** 自己光柵化成每個陣營一張 A8 圖（掃描線填三角形、Wu 反鋸齒線），再自己混進 RGB565 緩衝區；
   **不縮放的圖磚**和**快取貼上畫面**也是自己逐列複製。交給 LVGL 畫時，不管裁切範圍多小，它都會處理整張圖，一條窄條就要幾十毫秒。
 - LVGL 的記憶體配置改成優先用 PSRAM（`main/lv_mem_psram.c`），中文名稱的字形快取才不會吃光內部 RAM。
+- **放大的圖磚**：整數倍放大（z17 用 z16 的圖磚放大 2 倍等）也自己貼。交給 LVGL 縮放時，一幀要 3 秒以上。
+- **Field 光柵化**：每個三角形每一列只記起點和終點，最後逐列累加，不管三角形多大，每列都只寫兩個位元組；
+  整個範圍都在三角形裡的 Field 不畫，只把那個陣營的層數加一。左右拖曳時補畫的是又窄又高的直條（4×440），
+  這時改成 x、y 對調、一欄一欄畫，一條從 170 ms 降到 15 ms。
 - 實測（約 800 個 Portal、850 條 Link、570 個 Field，z16）：拖曳時每秒處理 4–9 次手指移動，每幀 50–75 ms；靜止後整張重畫快取約 0.25 秒。
+  z17 以上的真實拖曳每幀 53–68 ms，跟 z16 差不多。
 
 ## 限制
 
-- 板子只顯示 IITC 送來的資料，不能自己向 Intel 要資料；在板子上平移到 IITC 範圍外會是空白。
+- 板子只顯示 IITC 送來的資料，不能自己向 Intel 要資料；在板子上平移到 IITC 範圍外，只有底圖，沒有 Portal、Link、Field。
 - Google 底圖沒辦法在板子上顯示（只能透過 Google Maps 的 JavaScript API 使用），改用 CartoDB Dark Matter。
 - 跨換日線（經度 ±180°）的 Link／Field 不處理。
 - Wi-Fi 帳密在編譯時設定（menuconfig）。
