@@ -317,8 +317,7 @@ static bool download(const char *url, int *status_out)
         };
         s_client = esp_http_client_init(&cfg);
         if (!s_client) return false;
-        strncpy(s_client_host, host, sizeof(s_client_host) - 1);
-        s_client_host[sizeof(s_client_host) - 1] = '\0';
+        strlcpy(s_client_host, host, sizeof(s_client_host));
     } else {
         esp_http_client_set_url(s_client, url);
     }

@@ -64,8 +64,7 @@ static uint8_t clamp_u8(int32_t v, int32_t max)
 
 static void copy_str(char *dst, size_t size, const char *src)
 {
-    strncpy(dst, src, size - 1);
-    dst[size - 1] = '\0';
+    strlcpy(dst, src, size);
 }
 
 static char *dup_str(const char *s)

@@ -1235,8 +1235,7 @@ static void select_at(lv_point_t pt)
     }
 
     if (best && best->guid[0]) {
-        strncpy(s_selected, best->guid, sizeof(s_selected) - 1);
-        s_selected[sizeof(s_selected) - 1] = '\0';
+        strlcpy(s_selected, best->guid, sizeof(s_selected));
         panel_show();
     } else {
         s_selected[0] = '\0';
@@ -1546,9 +1545,8 @@ void ui_set_map(model_map_t *m)
         s_map_gen++;             /* field 圖層要重算 */
         if (!same_view) view_fit();
         if (m->selected[0] && !same_view) {
-            strncpy(s_selected, m->selected, sizeof(s_selected) - 1);
-            s_selected[sizeof(s_selected) - 1] = '\0';
-        }
+            strlcpy(s_selected, m->selected, sizeof(s_selected));
+            }
         lv_obj_add_flag(s_empty_label, LV_OBJ_FLAG_HIDDEN);
         ui_set_attribution(attr);
         if (!lv_obj_has_flag(s_panel, LV_OBJ_FLAG_HIDDEN)) panel_show();
@@ -1684,8 +1682,7 @@ void ui_set_portal(model_portal_detail_t *d)
         old = s_detail;
         s_detail = d;
         /* IITC 選了這個 Portal：板子上也選它並打開面板 */
-        strncpy(s_selected, d->guid, sizeof(s_selected) - 1);
-        s_selected[sizeof(s_selected) - 1] = '\0';
+        strlcpy(s_selected, d->guid, sizeof(s_selected));
         panel_show();
         cache_invalidate();
         lv_obj_invalidate(s_map_obj);
