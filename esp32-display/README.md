@@ -26,7 +26,7 @@ IITC 是在 `intel.ingress.com` 網頁裡執行的 userscript，需要 Google �
   Link／Field 多的地圖（約 200 KB）要 1 MB 以上的 PSRAM，會配置失敗。Portal 詳細資料很小，仍然用 cJSON。
 
 板級程式（`main/board.c`：RGB 時序、CH422G、GT911、防閃爍設定）取自
-[rk1029/diguaqiu-esp32-all](https://github.com/rk1029/diguaqiu-esp32-all)。
+Waveshare 官方的 [waveshareteam/ESP32-S3-Touch-LCD-7](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-7)。
 
 ## 板子上的操作
 

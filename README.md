@@ -50,5 +50,5 @@ IITC 本身的其他程式碼沒有修改，跟上游一致。
 
 - **IITC**：[IITC-CE](https://github.com/IITC-CE/ingress-intel-total-conversion)，延續自原本的 [iitc-project](https://github.com/iitc-project/ingress-intel-total-conversion)。
   IITC 的安裝、文件和最新消息請看 [iitc.app](https://iitc.app/)。
-- **板子的驅動程式**（螢幕時序、觸控、IO 擴充）：取自 [rk1029/diguaqiu-esp32-all](https://github.com/rk1029/diguaqiu-esp32-all)。
+- **板子的驅動程式**（螢幕時序、觸控、IO 擴充）：來自 Waveshare 官方的 [waveshareteam/ESP32-S3-Touch-LCD-7](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-7)。
 - 授權沿用 IITC 的 [ISC License](LICENSE)，其他相關說明見 [ATTRIBUTION.md](ATTRIBUTION.md)。
