@@ -43,7 +43,7 @@ void app_main(void)
     }
 
     /* 先啟動 Wi-Fi 再開背光：第一次開機射頻校正會寫 Flash，寫的時候不能同時從 font 分割區讀字型，
-     * 所以拿著 LVGL 鎖（不畫圖）做完（同 diguaqiu 的做法） */
+     * 所以拿著 LVGL 鎖（不畫圖）做完 */
     if (lvgl_port_lock(0)) {
         wifi_start();
         vTaskDelay(pdMS_TO_TICKS(120));

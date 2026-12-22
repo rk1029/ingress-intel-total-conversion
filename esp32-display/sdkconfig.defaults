@@ -22,12 +22,13 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 
 # 程式碼和唯讀資料開機時搬進 PSRAM 執行（XIP），寫 Flash（Wi-Fi 射頻校正）時不必關快取，
-# LCD bounce buffer 中斷照常從 PSRAM 搬畫面，畫面不閃（同 diguaqiu 的設定，IDF rgb_lcd 文件建議的做法）。
+# LCD bounce buffer 中斷照常從 PSRAM 搬畫面，畫面不閃（Waveshare 官方範例 09_lvgl_v9_demo 也這樣設，IDF rgb_lcd 文件建議的做法）。
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
-# 不開 LCD_RGB_RESTART_IN_VSYNC，原因見 diguaqiu 的 sdkconfig.defaults。
+# 不開 LCD_RGB_RESTART_IN_VSYNC：它會讓驅動「每一格」都在 VSYNC 中斷裡重設 DMA，
+# 中斷一被延遲（例如 Wi-Fi），重啟就落在新的一格開始之後，畫面上方幾行錯位閃爍。
 
 # Wi-Fi／lwIP／TLS 的緩衝區盡量放 PSRAM，內部 RAM 留給 LCD bounce buffer 和 DMA
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y

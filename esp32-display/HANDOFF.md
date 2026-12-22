@@ -17,7 +17,7 @@ IITC 是在 `intel.ingress.com` 頁面裡執行的 JS userscript，需要 Google
 | B. ESP32 直接連 Intel | 板子帶 sessionid/csrftoken 呼叫 getEntities | ❌ 違反 Niantic ToS、帳號風險高、cookie 會過期 |
 | C. 純畫面鏡像 | 板子只顯示 PC 端擷取的 JPEG | ❌ 不算真正的 port |
 
-框架選 **ESP-IDF + LVGL 9**，與參考專案 [rk1029/diguaqiu-esp32-all](https://github.com/rk1029/diguaqiu-esp32-all)（私人 repo，用 `gh` 才讀得到）相同。
+框架選 **ESP-IDF + LVGL 9**，與 Waveshare 官方範例 [waveshareteam/ESP32-S3-Touch-LCD-7](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-7)（`ESP-IDF/09_lvgl_v9_demo`）相同。
 
 ```
 IITC（瀏覽器／IITC Mobile）
@@ -29,7 +29,7 @@ IITC（瀏覽器／IITC Mobile）
 | 檔案 | 內容 |
 |---|---|
 | `plugins/esp32-display.js` | IITC plugin：設定對話框（裝置位址存 localStorage）；`mapDataRefreshEnd` 後 1 秒送地圖，`portalDetailsUpdated` 時送 Portal 詳細資料 |
-| `esp32-display/main/board.c/.h` | **原封不動**取自 diguaqiu：I2C、CH422G、ST7262 RGB 時序、GT911、esp_lvgl_port（direct mode + bounce buffer，LVGL 和 LCD 中斷都在 Core 1） |
+| `esp32-display/main/board.c/.h` | 來自 Waveshare 官方範例：I2C、CH422G、ST7262 RGB 時序、GT911、esp_lvgl_port（direct mode + bounce buffer，LVGL 和 LCD 中斷都在 Core 1） |
 | `main/main.c` | 開機順序：NVS → board → 字型 → UI → Wi-Fi（拿 LVGL 鎖，避免寫 Flash 時讀字型）→ 背光 → server |
 | `main/wifi.c` | STA 連線，帳密來自 Kconfig；mDNS `iitc-display.local` |
 | `main/server.c` | HTTPS 443 + HTTP 80，CORS 和 `Access-Control-Allow-Private-Network`；body 讀進 PSRAM（上限 1 MB）；在 Core 0 執行 |
@@ -42,7 +42,7 @@ IITC（瀏覽器／IITC Mobile）
 | `main/font.c/.h` | 從 `font` 分割區 mmap .ttf，用 LVGL Tiny TTF 載入；沒有字型時退回 Montserrat |
 | `main/CMakeLists.txt` | 第一次建置時用 openssl 產生自簽憑證到 `main/certs/`（已 gitignore） |
 | `partitions.csv` | nvs、phy、factory 3 MB、font 0x310000 起 12.9 MB |
-| `sdkconfig.defaults` | 以 diguaqiu 的設定為基礎（PSRAM XIP、cache、Wi-Fi 緩衝放 PSRAM），另外加上 HTTPS server、mbedTLS 放 PSRAM、Tiny TTF |
+| `sdkconfig.defaults` | CPU、Flash、PSRAM（Octal 80 MHz、XIP）、cache、FreeRTOS 1000 Hz 和 LVGL 基本設定同 Waveshare 官方範例 `09_lvgl_v9_demo`；Flash 改 16 MB，另外加上 Wi-Fi／mbedTLS 緩衝放 PSRAM、HTTPS server、LVGL 配置放 PSRAM、Tiny TTF、PNG／JPEG 解碼、效能取樣 |
 
 ## 3. 驗證過的
 
@@ -64,15 +64,15 @@ IITC（瀏覽器／IITC Mobile）
 - **自簽憑證的使用體驗**：每個瀏覽器都要先打開一次 `https://<IP>/` 接受憑證。另一個做法是讓板子用使用者自己的 CA 簽發的憑證。
 - **Chrome 的區網存取限制**仍在演進：目前送 `text/plain` 避開預檢，server 也回應 OPTIONS 和 `Access-Control-Allow-Private-Network`。
 - 不處理跨換日線的 Link／Field。
-- Wi-Fi 帳密在編譯時固定。可以參考 diguaqiu 的 `net.c`（NVS 儲存、掃描、螢幕鍵盤）改成在板子上設定。
+- Wi-Fi 帳密在編譯時固定，還不能在板子上設定。
 - 在板子上點 Portal 不會回傳給 IITC，資料只有 IITC → 板子單向。
-- 底圖圖磚每張都要重新做 TLS 握手（CartoDB、Esri 都回 `Connection: close`），一張約 0.6 秒。
+- CartoDB 每次回應都回 `Connection: close`，每張圖磚都要重新做 TLS 握手，一張約 0.6 秒；Esri 會保留連線，一張約 0.15 秒。
   開 `CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS` 加速會和 `MBEDTLS_DYNAMIC_BUFFER` 衝突，關連線時弄壞 heap（實測），所以沒開。
 - IITC 內建的 CARTO 金鑰會用完每月額度（2026-12 實測回 429），這時板子自動改用 Esri 深灰底圖。
 
 ## 6. 可能的下一步
 
-- 在板子上設定 Wi-Fi（移植 diguaqiu 的 `net.c` 和 `ui_settings`）。
+- 在板子上設定 Wi-Fi：帳密存 NVS、掃描附近的網路、用螢幕鍵盤輸入密碼。
 - 板子 → IITC 雙向：plugin 輪詢 `GET /api/events`，在板子上點 Portal 時，IITC 跟著選取。
 - 圖磚下載：每張都要重新 TLS 握手（約 0.6 秒）。可以試著同時開兩條下載，或換成保留連線的圖磚來源。
 
