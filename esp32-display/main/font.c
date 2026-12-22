@@ -11,6 +11,9 @@ static const char *TAG = "font";
 
 static const lv_font_t *s_text = &lv_font_montserrat_16;
 static const lv_font_t *s_title = &lv_font_montserrat_20;
+static const lv_font_t *s_label = &lv_font_montserrat_14;
+/* 地圖上同時有幾十個中文名稱，字形快取要比預設的 256 個大，拖曳時才不必每幀重算字形 */
+#define LABEL_GLYPH_CACHE 768
 static bool s_has_ttf;
 
 static uint32_t be32(const uint8_t *p)
@@ -67,15 +70,19 @@ void font_init(void)
 
     lv_font_t *text = lv_tiny_ttf_create_data(data, size, CONFIG_IITC_FONT_SIZE);
     lv_font_t *title = lv_tiny_ttf_create_data(data, size, CONFIG_IITC_FONT_SIZE + 6);
-    if (!text || !title) {
+    lv_font_t *label =
+        lv_tiny_ttf_create_data_ex(data, size, CONFIG_IITC_FONT_SIZE - 3, LV_FONT_KERNING_NONE, LABEL_GLYPH_CACHE);
+    if (!text || !title || !label) {
         ESP_LOGE(TAG, "Tiny TTF could not load the font");
         return;
     }
     /* TrueType 字型沒有 LV_SYMBOL_* 圖示，缺的字退回 Montserrat */
     text->fallback = &lv_font_montserrat_16;
     title->fallback = &lv_font_montserrat_20;
+    label->fallback = &lv_font_montserrat_14;
     s_text = text;
     s_title = title;
+    s_label = label;
     s_has_ttf = true;
     ESP_LOGI(TAG, "TrueType font loaded (%u KB)", (unsigned)(size / 1024));
 }
@@ -83,6 +90,11 @@ void font_init(void)
 const lv_font_t *font_text(void)
 {
     return s_text;
+}
+
+const lv_font_t *font_label(void)
+{
+    return s_label;
 }
 
 const lv_font_t *font_title(void)

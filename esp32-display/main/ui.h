@@ -23,6 +23,12 @@ void ui_map_changed(void);
 /** 更新地圖右下角的底圖出處（空字串 = 隱藏）。呼叫端要拿著 LVGL 鎖。 */
 void ui_set_attribution(const char *text);
 
+/**
+ * 效能測試：模擬拖曳 frames 幀，量每幀完整重畫、畫拖曳快取、用快取拖曳各要幾毫秒。
+ * 在 LVGL 任務裡跑，這個函式等它跑完；沒有地圖資料時回傳 false。從 HTTP 任務呼叫，不要拿著 LVGL 鎖。
+ */
+bool ui_bench(int frames, int *full_ms, int *cache_ms, int *drag_ms, int layer_ms[6], int cache_layer_ms[6]);
+
 /** 顯示 Portal 詳細資料（UI 接手 d）。可在任何任務呼叫。 */
 void ui_set_portal(model_portal_detail_t *d);
 

@@ -5,10 +5,14 @@
 #include <string.h>
 #include "board.h"
 #include "esp_lvgl_port.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "font.h"
 #include "geo.h"
+#include "perf.h"
 #include "tiles.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "wifi.h"
 
 #define BAR_H    40
@@ -16,6 +20,11 @@
 #define MAP_H    (BOARD_LCD_V_RES - BAR_H)
 #define PANEL_W  330
 #define HIT_R    26      /* 點 Portal 的判定半徑（像素） */
+/* 地圖上的 Portal 名稱：同 IITC 的 portal-names plugin，縮放 16 以上才顯示，互相重疊的就不畫 */
+#define LABEL_MIN_ZOOM 16
+#define LABEL_MAX      80     /* 一個畫面最多幾個名稱 */
+#define LABEL_MAX_W    150    /* 名稱最寬幾像素，再長就截掉 */
+#define LABEL_PAD      3
 #define DRAG_MIN 8       /* 移動超過這麼多像素才算拖曳，不算點擊 */
 /* 縮放一律是 2 的次方，圖磚才能 1:1 直接貼上（不必縮放，清楚也快） */
 #define ZOOM_STEP 2.0f
@@ -49,6 +58,41 @@ static float s_off_x = MAP_W / 2.0f;
 static float s_off_y = MAP_H / 2.0f;
 static bool s_dragging;
 static int32_t s_drag_dist;
+
+/*
+ * 拖曳快取：把整張地圖畫進一張螢幕大小的圖（PSRAM），拖曳中每一幀只要貼這張圖、
+ * 再把邊緣新露出來的那一條完整畫出來。不必每幀重畫幾百個 field、link、portal 和名稱。
+ * 不只拖曳中：只要快取有效，畫面就是「平移過的快取 + 露出來的窄條」，放開手指不必完整重畫
+ * （觸控晶片偶爾會短暫回報放開，或使用者一下一下地拖，每次都完整重畫會卡住，實測）。
+ * 畫快取要半秒，所以在畫面靜止 0.8 秒、沒人摸的時候才在新位置重畫（cache_idle_cb）。
+ * 內容改變（新資料、縮放、選取）時作廢：之後完整重畫，靜止後再畫快取。
+ * 位置移動、新圖磚只標記「過時」：照用，靜止後重畫。在那之前新圖磚只出現在快取外的窄條裡。
+ */
+static lv_obj_t *s_cache_canvas;
+static lv_draw_buf_t *s_cache_buf;
+static lv_image_dsc_t s_cache_img;
+static bool s_cache_valid;
+static bool s_cache_stale;             /* 還能用，但內容舊了（例如有新圖磚），靜止後重畫 */
+static float s_cache_ox, s_cache_oy;   /* 畫快取時的 s_off_x／s_off_y */
+/*
+ * 快取是環形的：檢視裡的 (x, y) 存在緩衝區的 ((x + s_ring_x) mod W, (y + s_ring_y) mod H)。
+ * 拖曳時只改起點，不搬資料。
+ */
+static int32_t s_ring_x, s_ring_y;
+static bool s_pressed;                 /* 手指在地圖上 */
+static int64_t s_last_change_us;       /* 最後一次作廢快取的時間 */
+
+static void cache_invalidate(void)
+{
+    s_cache_valid = false;
+    s_last_change_us = esp_timer_get_time();
+}
+
+static void cache_mark_stale(void)
+{
+    s_cache_stale = true;
+    s_last_change_us = esp_timer_get_time();
+}
 
 static lv_obj_t *s_map_obj;
 static lv_obj_t *s_status_left;
@@ -90,6 +134,7 @@ static void view_zoom(float factor)
     s_off_x = MAP_W / 2.0f + (s_off_x - MAP_W / 2.0f) * factor;
     s_off_y = MAP_H / 2.0f + (s_off_y - MAP_H / 2.0f) * factor;
     s_scale = ns;
+    cache_invalidate();
     lv_obj_invalidate(s_map_obj);
 }
 
@@ -102,13 +147,267 @@ static inline geo_pt_t to_screen(geo_pt_t p)
 
 /* 裁切範圍：比地圖物件大一點，線條端點和外框不會在邊緣被截斷 */
 #define CLIP_MARGIN 12.0f
-#define CLIP_X0     (-CLIP_MARGIN)
-#define CLIP_Y0     (-CLIP_MARGIN)
-#define CLIP_X1     (MAP_W + CLIP_MARGIN)
-#define CLIP_Y1     (MAP_H + CLIP_MARGIN)
+/* 這次要畫的範圍（地圖物件座標）：整張地圖，或拖曳時新露出來的窄條。範圍外的東西不交給 LVGL */
+static float s_cull_x0 = -CLIP_MARGIN, s_cull_y0 = -CLIP_MARGIN;
+static float s_cull_x1 = MAP_W + CLIP_MARGIN, s_cull_y1 = MAP_H + CLIP_MARGIN;
+#define CLIP_X0 s_cull_x0
+#define CLIP_Y0 s_cull_y0
+#define CLIP_X1 s_cull_x1
+#define CLIP_Y1 s_cull_y1
+
+/*
+ * Field 圖層：LVGL 的軟體三角形很慢（300 個半透明 field 一幀要 2 秒），所以大範圍重畫時自己掃描線填色：
+ * 每個陣營一張 A8 圖（每個像素記被幾個 field 蓋到），換成透明度後用一次貼圖畫上去。
+ * 檢視或資料沒變時沿用上次算好的圖。拖曳時新露出來的窄條還是用 LVGL 的三角形（面積小，很快）。
+ */
+#define FIELD_MAX_OVERLAP 15
+static uint8_t *s_field_buf[TEAM_COUNT];
+static lv_image_dsc_t s_field_img[TEAM_COUNT];
+static bool s_field_used[TEAM_COUNT];
+static unsigned s_map_gen;
+static struct {
+    bool valid;
+    unsigned gen;
+    float ox, oy, scale;
+} s_field_key;
+
+/* 這次要更新的範圍（地圖物件座標，含邊界）：整張，或拖曳時新露出來的窄條。只寫這個範圍裡的像素 */
+static int s_rx0, s_ry0, s_rx1 = MAP_W - 1, s_ry1 = MAP_H - 1;
+
+/* 掃描線填三角形：像素中心在三角形裡的才算（共用的邊只算一次，相鄰的 field 不會疊出一條深色線） */
+static void raster_triangle(uint8_t *buf, geo_pt_t p0, geo_pt_t p1, geo_pt_t p2)
+{
+    const float ymin = fminf(p0.y, fminf(p1.y, p2.y));
+    const float ymax = fmaxf(p0.y, fmaxf(p1.y, p2.y));
+    const float xmin = fminf(p0.x, fminf(p1.x, p2.x));
+    const float xmax = fmaxf(p0.x, fmaxf(p1.x, p2.x));
+    if (xmax < s_rx0 || xmin > s_rx1 + 1 || ymax < s_ry0 || ymin > s_ry1 + 1) return;
+    int y0 = (int)ceilf(ymin - 0.5f), y1 = (int)ceilf(ymax - 0.5f) - 1;
+    if (y0 < s_ry0) y0 = s_ry0;
+    if (y1 > s_ry1) y1 = s_ry1;
+    const geo_pt_t e[3][2] = {{p0, p1}, {p1, p2}, {p2, p0}};
+    for (int y = y0; y <= y1; y++) {
+        const float yc = y + 0.5f;
+        float xs[2];
+        int n = 0;
+        for (int k = 0; k < 3 && n < 2; k++) {
+            const geo_pt_t a = e[k][0], b = e[k][1];
+            if ((a.y <= yc && yc < b.y) || (b.y <= yc && yc < a.y)) {
+                xs[n++] = a.x + (yc - a.y) * (b.x - a.x) / (b.y - a.y);
+            }
+        }
+        if (n < 2) continue;
+        const float xl = fminf(xs[0], xs[1]), xr = fmaxf(xs[0], xs[1]);
+        int x0 = (int)ceilf(xl - 0.5f), x1 = (int)ceilf(xr - 0.5f) - 1;
+        if (x0 < s_rx0) x0 = s_rx0;
+        if (x1 > s_rx1) x1 = s_rx1;
+        uint8_t *row = buf + (size_t)y * MAP_W;
+        for (int x = x0; x <= x1; x++) {
+            if (row[x] < FIELD_MAX_OVERLAP) row[x]++;
+        }
+    }
+}
+
+/* Wu 反鋸齒線：亮度取最大值寫進 A8（不會因為重疊變得比 255 更不透明） */
+static inline void plot_max(uint8_t *buf, int x, int y, float c)
+{
+    if (x < s_rx0 || x > s_rx1 || y < s_ry0 || y > s_ry1) return;
+    const uint8_t v = (uint8_t)(c * 255.0f + 0.5f);
+    uint8_t *p = buf + (size_t)y * MAP_W + x;
+    if (v > *p) *p = v;
+}
+
+static void raster_line(uint8_t *buf, geo_pt_t a, geo_pt_t b)
+{
+    if (!geo_clip_line(s_rx0 - 2, s_ry0 - 2, s_rx1 + 3, s_ry1 + 3, &a, &b)) return;
+    float x0 = a.x - 0.5f, y0 = a.y - 0.5f, x1 = b.x - 0.5f, y1 = b.y - 0.5f;  /* 像素中心在 +0.5 */
+    const bool steep = fabsf(y1 - y0) > fabsf(x1 - x0);
+    if (steep) {
+        float t = x0; x0 = y0; y0 = t;
+        t = x1; x1 = y1; y1 = t;
+    }
+    if (x0 > x1) {
+        float t = x0; x0 = x1; x1 = t;
+        t = y0; y0 = y1; y1 = t;
+    }
+    const float dx = x1 - x0;
+    const float g = dx < 0.001f ? 0.0f : (y1 - y0) / dx;
+    /* 寬 2 時再畫一條往次要軸偏 1 像素的線（同 LVGL 原本 s_scale >= 0.5 時寬 2） */
+    const int width = s_scale >= 0.5f ? 2 : 1;
+    const int xs = (int)lroundf(x0), xe = (int)lroundf(x1);
+    float y = y0 + g * (xs - x0);
+    for (int x = xs; x <= xe; x++, y += g) {
+        const int yi = (int)floorf(y);
+        const float f = y - yi;
+        for (int k = 0; k < width; k++) {
+            if (steep) {
+                plot_max(buf, yi + k, x, 1.0f - f);
+                plot_max(buf, yi + k + 1, x, f);
+            } else {
+                plot_max(buf, x, yi + k, 1.0f - f);
+                plot_max(buf, x, yi + k + 1, f);
+            }
+        }
+        if (width == 2) {
+            /* 兩條線中間那一格補滿 */
+            if (steep) {
+                plot_max(buf, yi + 1, x, 1.0f);
+            } else {
+                plot_max(buf, x, yi + 1, 1.0f);
+            }
+        }
+    }
+}
+
+/*
+ * 更新 field／link 圖層裡 r 這個範圍（地圖物件座標）。整張地圖時記下檢視，檢視沒變就沿用；
+ * 只更新一部分（拖曳時的窄條）時，其他地方是舊的，所以下次整張重畫時一定重算。
+ */
+static bool s_strip_mode;   /* 拖曳中補畫窄條：不畫名稱（接縫會切到，靜止後整張重畫時再畫） */
+
+static bool field_layer_build(const lv_area_t *r)
+{
+    const bool full = r->x1 <= 0 && r->y1 <= 0 && r->x2 >= MAP_W - 1 && r->y2 >= MAP_H - 1;
+    if (full && s_field_key.valid && s_field_key.gen == s_map_gen && s_field_key.ox == s_off_x &&
+        s_field_key.oy == s_off_y && s_field_key.scale == s_scale) {
+        return true;
+    }
+    s_rx0 = LV_MAX(0, r->x1);
+    s_ry0 = LV_MAX(0, r->y1);
+    s_rx1 = LV_MIN(MAP_W - 1, r->x2);
+    s_ry1 = LV_MIN(MAP_H - 1, r->y2);
+    if (s_rx0 > s_rx1 || s_ry0 > s_ry1) return false;
+    const int w = s_rx1 - s_rx0 + 1;
+
+    bool need[TEAM_COUNT] = {false};
+    for (size_t i = 0; i < s_map->field_count; i++) need[s_map->fields[i].team] = true;
+    for (size_t i = 0; i < s_map->link_count; i++) need[s_map->links[i].team] = true;
+    for (int t = 0; t < TEAM_COUNT; t++) {
+        s_field_used[t] = false;
+        if (!need[t]) continue;
+        if (!s_field_buf[t]) {
+            s_field_buf[t] = heap_caps_malloc(MAP_W * MAP_H, MALLOC_CAP_SPIRAM);
+            if (!s_field_buf[t]) return false;
+            s_field_img[t] = (lv_image_dsc_t){
+                .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_A8, .w = MAP_W, .h = MAP_H,
+                           .stride = MAP_W},
+                .data_size = MAP_W * MAP_H,
+                .data = s_field_buf[t],
+            };
+        }
+        for (int y = s_ry0; y <= s_ry1; y++) memset(s_field_buf[t] + (size_t)y * MAP_W + s_rx0, 0, w);
+        s_field_used[t] = true;
+    }
+
+    for (size_t i = 0; i < s_map->field_count; i++) {
+        const model_field_t *f = &s_map->fields[i];
+        raster_triangle(s_field_buf[f->team], to_screen(f->p[0]), to_screen(f->p[1]), to_screen(f->p[2]));
+    }
+
+    /* 被 n 個 field 蓋到的透明度：同 n 層 20% 的半透明疊起來 */
+    static uint8_t lut[256];
+    if (!lut[1]) {
+        for (int n = 0; n < 256; n++) {
+            lut[n] = n > FIELD_MAX_OVERLAP ? 0 : (uint8_t)lroundf(255.0f * (1.0f - powf(0.8f, (float)n)));
+        }
+    }
+    for (int t = 0; t < TEAM_COUNT; t++) {
+        if (!s_field_used[t]) continue;
+        for (int y = s_ry0; y <= s_ry1; y++) {
+            uint8_t *p = s_field_buf[t] + (size_t)y * MAP_W + s_rx0;
+            for (int x = 0; x < w; x++) p[x] = lut[p[x]];
+        }
+    }
+
+    /* link 也畫進同一張（不透明）：比 LVGL 的斜線快很多，LVGL 的斜線要算整個外框矩形的遮罩 */
+    for (size_t i = 0; i < s_map->link_count; i++) {
+        const model_link_t *l = &s_map->links[i];
+        raster_line(s_field_buf[l->team], to_screen(l->a), to_screen(l->b));
+    }
+    for (int t = 0; t < TEAM_COUNT; t++) {
+        if (s_field_used[t]) lv_image_cache_drop(&s_field_img[t]);
+    }
+
+    s_field_key.valid = full;
+    s_field_key.gen = s_map_gen;
+    s_field_key.ox = s_off_x;
+    s_field_key.oy = s_off_y;
+    s_field_key.scale = s_scale;
+    return true;
+}
+
+/* field 和 link 一律用自己畫的圖層，只更新這次要畫的範圍（整張或窄條） */
+static bool s_vector_drawn;   /* 這一輪 draw_map_content 已經畫過 field／link 圖層 */
+
+static bool use_vector_layer(const lv_layer_t *layer, const lv_area_t *a)
+{
+    const lv_area_t *c = &layer->_clip_area;
+    const lv_area_t r = {c->x1 - a->x1, c->y1 - a->y1, c->x2 - a->x1, c->y2 - a->y1};
+    return field_layer_build(&r);
+}
+
+static void layer_flush(lv_layer_t *layer);
+
+/*
+ * 把 field／link 圖層直接混進目標的 RGB565 緩衝區，只處理裁切範圍裡的像素。
+ * 交給 LVGL 畫 A8 圖時，不管裁切多小，它都會處理整張 800×440，一次窄條就要 80 多 ms。
+ * 目標不是 RGB565 時回傳 false，改用 LVGL 畫。
+ */
+static bool blend_vector_layer(lv_layer_t *layer, const lv_area_t *a)
+{
+    lv_draw_buf_t *db = layer->draw_buf;
+    if (!db || db->header.cf != LV_COLOR_FORMAT_RGB565) return false;
+    const lv_area_t *c = &layer->_clip_area;
+    const int32_t x1 = LV_MAX(c->x1, a->x1), y1 = LV_MAX(c->y1, a->y1);
+    const int32_t x2 = LV_MIN(c->x2, a->x1 + MAP_W - 1), y2 = LV_MIN(c->y2, a->y1 + MAP_H - 1);
+    if (x1 > x2 || y1 > y2) return true;
+
+    layer_flush(layer);   /* 底下的底圖要先畫好 */
+    const uint32_t stride = db->header.stride;
+    for (int t = 0; t < TEAM_COUNT; t++) {
+        if (!s_field_used[t]) continue;
+        const uint32_t col = TEAM_COLORS[t];
+        const int cr = (col >> 19) & 0x1F, cg = (col >> 10) & 0x3F, cb = (col >> 3) & 0x1F;
+        for (int32_t y = y1; y <= y2; y++) {
+            const uint8_t *src = s_field_buf[t] + (size_t)(y - a->y1) * MAP_W + (x1 - a->x1);
+            uint16_t *dst = (uint16_t *)(db->data + (size_t)(y - layer->buf_area.y1) * stride) +
+                            (x1 - layer->buf_area.x1);
+            for (int32_t x = 0; x <= x2 - x1; x++) {
+                const int al = src[x];
+                if (!al) continue;
+                const uint16_t d = dst[x];
+                if (al == 255) {
+                    dst[x] = (uint16_t)((cr << 11) | (cg << 5) | cb);
+                    continue;
+                }
+                const int dr = d >> 11, dg = (d >> 5) & 0x3F, dbl = d & 0x1F;
+                const int r = dr + (((cr - dr) * al + 128) >> 8);
+                const int g = dg + (((cg - dg) * al + 128) >> 8);
+                const int b = dbl + (((cb - dbl) * al + 128) >> 8);
+                dst[x] = (uint16_t)((r << 11) | (g << 5) | b);
+            }
+        }
+    }
+    return true;
+}
 
 static void draw_fields(lv_layer_t *layer, const lv_area_t *a)
 {
+    if (use_vector_layer(layer, a)) {
+        s_vector_drawn = true;
+        if (blend_vector_layer(layer, a)) return;
+        lv_draw_image_dsc_t img;
+        lv_draw_image_dsc_init(&img);
+        const lv_area_t area = {a->x1, a->y1, a->x1 + MAP_W - 1, a->y1 + MAP_H - 1};
+        for (int t = 0; t < TEAM_COUNT; t++) {
+            if (!s_field_used[t]) continue;
+            img.src = &s_field_img[t];
+            img.recolor = lv_color_hex(TEAM_COLORS[t]);
+            lv_draw_image(layer, &img, &area);
+        }
+        return;
+    }
+
     lv_draw_triangle_dsc_t dsc;
     lv_draw_triangle_dsc_init(&dsc);
     dsc.bg_opa = LV_OPA_20;
@@ -135,6 +434,7 @@ static void draw_fields(lv_layer_t *layer, const lv_area_t *a)
 
 static void draw_links(lv_layer_t *layer, const lv_area_t *a)
 {
+    if (s_vector_drawn) return;   /* 已經和 field 一起畫了 */
     lv_draw_line_dsc_t dsc;
     lv_draw_line_dsc_init(&dsc);
     dsc.width = s_scale >= 0.5f ? 2 : 1;
@@ -207,12 +507,36 @@ static void draw_portals(lv_layer_t *layer, const lv_area_t *a)
 
 /* ---------- 底圖 ---------- */
 
+/*
+ * 不縮放的圖磚直接逐列複製進目標的 RGB565 緩衝區，只複製裁切範圍裡的部分。
+ * 交給 LVGL 畫時，拖曳中一條窄窄的範圍也要花很多時間。目標或圖磚不是 RGB565 時回傳 false。
+ */
+static bool blit_tile(lv_layer_t *layer, const lv_image_dsc_t *img, int32_t x, int32_t y)
+{
+    lv_draw_buf_t *db = layer->draw_buf;
+    if (!db || db->header.cf != LV_COLOR_FORMAT_RGB565 || img->header.cf != LV_COLOR_FORMAT_RGB565) return false;
+    const lv_area_t *c = &layer->_clip_area;
+    const int32_t x1 = LV_MAX(c->x1, x), y1 = LV_MAX(c->y1, y);
+    const int32_t x2 = LV_MIN(c->x2, x + (int32_t)img->header.w - 1), y2 = LV_MIN(c->y2, y + (int32_t)img->header.h - 1);
+    if (x1 > x2 || y1 > y2) return true;
+    layer_flush(layer);   /* 底色要先畫好，不然會蓋掉圖磚 */
+    const uint32_t sstride = img->header.stride ? img->header.stride : img->header.w * 2;
+    const uint32_t dstride = db->header.stride;
+    const size_t bytes = (size_t)(x2 - x1 + 1) * 2;
+    for (int32_t yy = y1; yy <= y2; yy++) {
+        memcpy(db->data + (size_t)(yy - layer->buf_area.y1) * dstride + (size_t)(x1 - layer->buf_area.x1) * 2,
+               img->data + (size_t)(yy - y) * sstride + (size_t)(x1 - x) * 2, bytes);
+    }
+    return true;
+}
+
 static void draw_tile(lv_layer_t *layer, const lv_image_dsc_t *img, int32_t x, int32_t y, double scale)
 {
+    const int32_t s = (int32_t)lround(scale * LV_SCALE_NONE);
+    if (s == LV_SCALE_NONE && blit_tile(layer, img, x, y)) return;
     lv_draw_image_dsc_t dsc;
     lv_draw_image_dsc_init(&dsc);
     dsc.src = img;
-    const int32_t s = (int32_t)lround(scale * LV_SCALE_NONE);
     if (s != LV_SCALE_NONE) {
         dsc.scale_x = s;
         dsc.scale_y = s;
@@ -221,6 +545,22 @@ static void draw_tile(lv_layer_t *layer, const lv_image_dsc_t *img, int32_t x, i
     }
     const lv_area_t area = {x, y, x + TILES_PX - 1, y + TILES_PX - 1};
     lv_draw_image(layer, &dsc, &area);
+}
+
+/*
+ * 畫的時候還沒下載好的圖磚。下載好之後，把快取裡那一格補畫上去（拖曳中也是），
+ * 不然要等放開手指、整張重畫快取時才會出現，拖曳中看到的是一塊塊黑色。
+ */
+#define MISSING_MAX 48
+static struct { int8_t z; int32_t x, y; } s_missing[MISSING_MAX];
+static int s_missing_n;
+
+static void missing_add(int z, int32_t x, int32_t y)
+{
+    for (int i = 0; i < s_missing_n; i++) {
+        if (s_missing[i].z == z && s_missing[i].x == x && s_missing[i].y == y) return;
+    }
+    if (s_missing_n < MISSING_MAX) s_missing[s_missing_n++] = (typeof(s_missing[0])){(int8_t)z, x, y};
 }
 
 static void draw_tiles(lv_layer_t *layer, const lv_area_t *a)
@@ -276,6 +616,7 @@ static void draw_tiles(lv_layer_t *layer, const lv_area_t *a)
             draw_tile(layer, img, x, y, scale);
             continue;
         }
+        missing_add(tz, tx, ty);
         /* 還沒下載好：先把上一級的圖磚放大兩倍頂著（縮放時比較不會整片空白） */
         if (tz <= zmin) continue;
         const lv_image_dsc_t *parent = tiles_get(tz - 1, tx >> 1, ty >> 1, false);
@@ -293,19 +634,346 @@ static void draw_tiles(lv_layer_t *layer, const lv_area_t *a)
     }
 }
 
+/* ---------- Portal 名稱 ---------- */
+
+static bool overlaps(const lv_area_t *r, const lv_area_t *placed, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (r->x1 <= placed[i].x2 + 2 && r->x2 >= placed[i].x1 - 2 && r->y1 <= placed[i].y2 + 1 &&
+            r->y2 >= placed[i].y1 - 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void draw_labels(lv_layer_t *layer, const lv_area_t *a)
+{
+    if (s_map->zoom + log2f(s_scale) < LABEL_MIN_ZOOM - 0.01f) return;
+    const lv_font_t *font = font_label();
+
+    lv_draw_rect_dsc_t bg;
+    lv_draw_rect_dsc_init(&bg);
+    bg.bg_color = lv_color_hex(COLOR_BG);
+    bg.bg_opa = LV_OPA_60;
+    bg.radius = 3;
+
+    lv_draw_label_dsc_t text;
+    lv_draw_label_dsc_init(&text);
+    text.font = font;
+    text.color = lv_color_hex(COLOR_TEXT);
+    text.flag = LV_TEXT_FLAG_EXPAND;  /* 不換行；太長的部分由裁切範圍截掉 */
+
+    lv_area_t placed[LABEL_MAX];
+    int n = 0;
+    const lv_area_t clip = layer->_clip_area;
+
+    /* 先畫選取中的 Portal，再從 8 級往下：名稱擠不下時，留下比較重要的 */
+    for (int pass = -1; pass <= 8 && n < LABEL_MAX; pass++) {
+        for (size_t i = 0; i < s_map->portal_count && n < LABEL_MAX; i++) {
+            model_portal_t *p = &s_map->portals[i];
+            if (!p->title || !p->title[0]) continue;
+            const bool selected = s_selected[0] && strcmp(p->guid, s_selected) == 0;
+            if (pass < 0 ? !selected : (selected || p->level != 8 - pass)) continue;
+            const geo_pt_t s = to_screen(p->p);
+            if (s.x < 0 || s.x >= MAP_W || s.y < 0 || s.y >= MAP_H) continue;
+
+            if (p->label_w == 0) {
+                lv_point_t size;
+                lv_text_get_size(&size, p->title, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_EXPAND);
+                p->label_w = (int16_t)LV_CLAMP(1, size.x, INT16_MAX);
+                p->label_h = (int16_t)LV_CLAMP(1, size.y, INT16_MAX);
+            }
+            const int32_t w = LV_MIN(p->label_w, LABEL_MAX_W);
+            const int32_t x = a->x1 + (int32_t)lroundf(s.x) - w / 2;
+            const int32_t y = a->y1 + (int32_t)lroundf(s.y) + portal_radius(p) + 3;
+            const lv_area_t box = {x - LABEL_PAD, y - 1, x + w - 1 + LABEL_PAD, y + p->label_h};
+            if (overlaps(&box, placed, n)) continue;
+            placed[n++] = box;
+
+            lv_draw_rect(layer, &bg, &box);
+            const lv_area_t text_clip = {LV_MAX(clip.x1, box.x1), LV_MAX(clip.y1, box.y1), LV_MIN(clip.x2, box.x2),
+                                         LV_MIN(clip.y2, box.y2)};
+            if (text_clip.x1 > text_clip.x2 || text_clip.y1 > text_clip.y2) continue;
+            layer->_clip_area = text_clip;
+            text.text = p->title;
+            const lv_area_t area = {x, y, x + p->label_w - 1, y + p->label_h - 1};
+            lv_draw_label(layer, &text, &area);
+            layer->_clip_area = clip;
+        }
+    }
+}
+
+/* 要畫哪幾層（效能測試時一次只開一層） */
+enum { LAYER_TILES = 1, LAYER_FIELDS = 2, LAYER_LINKS = 4, LAYER_PORTALS = 8, LAYER_LABELS = 16, LAYER_ALL = 31 };
+static unsigned s_layers = LAYER_ALL;
+
+/* 把這一層已經排好的 LVGL 繪圖工作馬上做完（同 lv_canvas_finish_layer），之後才能直接寫緩衝區 */
+static void layer_flush(lv_layer_t *layer)
+{
+    while (layer->draw_task_head) {
+        lv_draw_dispatch_wait_for_request();
+        if (!lv_draw_dispatch_layer(lv_display_get_default(), layer)) {
+            lv_draw_wait_for_finish();
+            lv_draw_dispatch_request();
+        }
+    }
+}
+
+static void draw_map_content(lv_layer_t *layer, const lv_area_t *a)
+{
+    const lv_area_t *c = &layer->_clip_area;
+    s_cull_x0 = LV_MAX(0, c->x1 - a->x1) - CLIP_MARGIN;
+    s_cull_y0 = LV_MAX(0, c->y1 - a->y1) - CLIP_MARGIN;
+    s_cull_x1 = LV_MIN(MAP_W, c->x2 - a->x1 + 1) + CLIP_MARGIN;
+    s_cull_y1 = LV_MIN(MAP_H, c->y2 - a->y1 + 1) + CLIP_MARGIN;
+
+    /* 底色自己畫（地圖物件和畫面本身都不畫背景）：拖曳時被快取蓋住的地方就不必每幀填一次 */
+    lv_draw_rect_dsc_t bg;
+    lv_draw_rect_dsc_init(&bg);
+    bg.bg_color = lv_color_hex(COLOR_BG);
+    bg.bg_opa = LV_OPA_COVER;
+    lv_draw_rect(layer, &bg, a);
+
+    /* 順序同 IITC：底圖、field、link，portal 在最上面 */
+    s_vector_drawn = false;
+    if (s_layers & LAYER_TILES) draw_tiles(layer, a);
+    if (s_layers & LAYER_FIELDS) draw_fields(layer, a);
+    if (s_layers & LAYER_LINKS) draw_links(layer, a);
+    if (s_layers & LAYER_PORTALS) draw_portals(layer, a);
+    if ((s_layers & LAYER_LABELS) && !s_strip_mode) draw_labels(layer, a);
+}
+
+/* 把目前的檢視畫進拖曳快取。不能在重繪途中呼叫（在觸控事件裡呼叫）。 */
+static bool cache_render(void)
+{
+    if (!s_map) return false;
+    if (!s_cache_buf) {
+        s_cache_buf = lv_draw_buf_create(MAP_W, MAP_H, LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
+        if (!s_cache_buf) return false;   /* 記憶體不夠：照舊每幀完整重畫 */
+        s_cache_canvas = lv_canvas_create(lv_screen_active());
+        lv_obj_add_flag(s_cache_canvas, LV_OBJ_FLAG_HIDDEN);
+        lv_canvas_set_draw_buf(s_cache_canvas, s_cache_buf);
+        s_cache_img = (lv_image_dsc_t){
+            .header = s_cache_buf->header,
+            .data_size = s_cache_buf->data_size,
+            .data = s_cache_buf->data,
+        };
+    }
+    s_missing_n = 0;   /* 整張重畫：還缺的會在這次重新記下 */
+    lv_layer_t layer;
+    lv_canvas_init_layer(s_cache_canvas, &layer);
+    const lv_area_t a = {0, 0, MAP_W - 1, MAP_H - 1};
+    draw_map_content(&layer, &a);
+    lv_canvas_finish_layer(s_cache_canvas, &layer);
+    lv_image_cache_drop(&s_cache_img);
+    s_ring_x = s_ring_y = 0;
+    s_cache_ox = s_off_x;
+    s_cache_oy = s_off_y;
+    s_cache_valid = true;
+    s_cache_stale = false;
+    return true;
+}
+
+/*
+ * 拖曳中：把快取跟著手指平移，只補畫這一次新露出來的那一條，畫進快取裡。
+ * 這樣每幀的工作量只跟這一幀移動的距離有關，不會隨著拖得越遠越慢。
+ * 窄條接縫上的 portal 名稱可能被切掉或重疊，靜止後整張重畫快取時就會修正。
+ */
+static void cache_scroll_impl(void);
+
+/* 把檢視座標裡的幾個範圍重畫進環形快取（不畫名稱：範圍邊上會被切到，靜止後整張重畫時再畫） */
+static void cache_draw_rects(const lv_area_t *rects, int n)
+{
+    lv_layer_t layer;
+    lv_canvas_init_layer(s_cache_canvas, &layer);
+    s_strip_mode = true;
+    const lv_area_t full = layer._clip_area;
+    for (int k = 0; k < n; k++) {
+        /* 一個範圍在緩衝區裡最多被環形切成四塊：每塊用對應的原點畫 */
+        for (int qy = 0; qy < 2; qy++) {
+            const int32_t sy = qy ? s_ring_y - MAP_H : s_ring_y;
+            for (int qx = 0; qx < 2; qx++) {
+                const int32_t sx = qx ? s_ring_x - MAP_W : s_ring_x;
+                const lv_area_t c = {LV_MAX(0, rects[k].x1 + sx), LV_MAX(0, rects[k].y1 + sy),
+                                     LV_MIN(MAP_W - 1, rects[k].x2 + sx), LV_MIN(MAP_H - 1, rects[k].y2 + sy)};
+                if (c.x1 > c.x2 || c.y1 > c.y2) continue;
+                layer._clip_area = c;
+                const lv_area_t a = {sx, sy, sx + MAP_W - 1, sy + MAP_H - 1};
+                draw_map_content(&layer, &a);
+            }
+        }
+    }
+    layer._clip_area = full;
+    s_strip_mode = false;
+    lv_canvas_finish_layer(s_cache_canvas, &layer);
+}
+
+/* 下載好的圖磚補畫進快取。回傳有沒有補。 */
+static bool cache_patch_tiles(void)
+{
+    if (!s_cache_valid || !s_map || !s_missing_n) return false;
+    int zmin, zmax;
+    if (!tiles_zoom_range(&zmin, &zmax)) return false;
+    int tz = s_map->zoom + (int)lroundf(log2f(s_scale));
+    if (tz > zmax) tz = zmax;
+    if (tz < zmin) tz = zmin;
+    const double unit = TILES_PX * s_scale * ldexp(1.0, s_map->zoom - tz);
+    /* 快取的檢視（s_cache_ox／oy）裡，世界原點的位置 */
+    const double ox = s_cache_ox - s_scale * s_map->center_x;
+    const double oy = s_cache_oy - s_scale * s_map->center_y;
+    lv_area_t rects[MISSING_MAX];
+    int n = 0;
+    for (int i = 0; i < s_missing_n;) {
+        const bool stale = s_missing[i].z != tz;   /* 縮放過了：不用補 */
+        if (!stale && !tiles_get(s_missing[i].z, s_missing[i].x, s_missing[i].y, false)) {
+            i++;
+            continue;
+        }
+        if (!stale) {
+            const int32_t x = (int32_t)lround(ox + s_missing[i].x * unit);
+            const int32_t y = (int32_t)lround(oy + s_missing[i].y * unit);
+            const int32_t w = (int32_t)lround(unit);
+            const lv_area_t r = {LV_MAX(0, x), LV_MAX(0, y), LV_MIN(MAP_W - 1, x + w - 1), LV_MIN(MAP_H - 1, y + w - 1)};
+            if (r.x1 <= r.x2 && r.y1 <= r.y2) rects[n++] = r;
+        }
+        s_missing[i] = s_missing[--s_missing_n];
+    }
+    if (!n) return false;
+    cache_draw_rects(rects, n);
+    return true;
+}
+
+static void cache_scroll(void)
+{
+    const int64_t t0 = esp_timer_get_time();
+    cache_scroll_impl();
+    perf_scroll((uint32_t)(esp_timer_get_time() - t0));
+}
+
+static void cache_scroll_impl(void)
+{
+    if (!s_cache_valid) return;
+    const int32_t dx = (int32_t)lroundf(s_off_x - s_cache_ox);
+    const int32_t dy = (int32_t)lroundf(s_off_y - s_cache_oy);
+    if (dx == 0 && dy == 0) return;
+    if (LV_ABS(dx) >= MAP_W / 2 || LV_ABS(dy) >= MAP_H / 2) {
+        cache_render();   /* 一次移動太多：整張重畫比較快 */
+        return;
+    }
+
+    /* 平移 (dx, dy)：新的 (x, y) = 舊的 (x - dx, y - dy)，只要移動環形的起點 */
+    s_ring_x = ((s_ring_x - dx) % MAP_W + MAP_W) % MAP_W;
+    s_ring_y = ((s_ring_y - dy) % MAP_H + MAP_H) % MAP_H;
+    s_cache_ox += dx;
+    s_cache_oy += dy;
+
+    /* 補畫露出來的左右一條和上下一條（不重疊，檢視座標） */
+    lv_area_t strips[2];
+    int n = 0;
+    int32_t x1 = 0, x2 = MAP_W - 1;
+    if (dx > 0) {
+        strips[n++] = (lv_area_t){0, 0, dx - 1, MAP_H - 1};
+        x1 = dx;
+    } else if (dx < 0) {
+        strips[n++] = (lv_area_t){MAP_W + dx, 0, MAP_W - 1, MAP_H - 1};
+        x2 = MAP_W + dx - 1;
+    }
+    if (dy > 0) {
+        strips[n++] = (lv_area_t){x1, 0, x2, dy - 1};
+    } else if (dy < 0) {
+        strips[n++] = (lv_area_t){x1, MAP_H + dy, x2, MAP_H - 1};
+    }
+
+    cache_draw_rects(strips, n);
+    s_cache_stale = true;   /* 接縫上的名稱：靜止後整張重畫 */
+}
+
+/*
+ * 把環形快取貼到畫面上（自己逐列複製，比 LVGL 貼圖快），檢視再偏移 (dx, dy)。
+ * 目標不是 RGB565 時回傳 false。
+ */
+static bool ring_blit(lv_layer_t *layer, const lv_area_t *a, int32_t dx, int32_t dy)
+{
+    lv_draw_buf_t *db = layer->draw_buf;
+    if (!db || db->header.cf != LV_COLOR_FORMAT_RGB565) return false;
+    const lv_area_t *c = &layer->_clip_area;
+    const int32_t vx0 = LV_MAX(LV_MAX(c->x1 - a->x1, dx), 0);
+    const int32_t vx1 = LV_MIN(LV_MIN(c->x2 - a->x1, MAP_W - 1 + dx), MAP_W - 1);
+    const int32_t y1 = LV_MAX(c->y1, a->y1), y2 = LV_MIN(c->y2, a->y1 + MAP_H - 1);
+    if (vx0 > vx1 || y1 > y2) return true;
+
+    layer_flush(layer);
+    const uint32_t cstride = s_cache_buf->header.stride, stride = db->header.stride;
+    const int32_t n = vx1 - vx0 + 1;
+    const int32_t bx0 = ((vx0 - dx + s_ring_x) % MAP_W + MAP_W) % MAP_W;
+    const int32_t first = LV_MIN(n, MAP_W - bx0);
+    for (int32_t y = y1; y <= y2; y++) {
+        const int32_t cy = y - a->y1 - dy;
+        if (cy < 0 || cy >= MAP_H) continue;
+        const uint8_t *src = s_cache_buf->data + (size_t)((cy + s_ring_y) % MAP_H) * cstride;
+        uint8_t *dst = db->data + (size_t)(y - layer->buf_area.y1) * stride + (size_t)(a->x1 + vx0 - layer->buf_area.x1) * 2;
+        memcpy(dst, src + (size_t)bx0 * 2, (size_t)first * 2);
+        if (n > first) memcpy(dst + (size_t)first * 2, src, (size_t)(n - first) * 2);
+    }
+    return true;
+}
+
+/* 在 clip 和 r 的交集裡完整畫一次地圖 */
+static void draw_map_clipped(lv_layer_t *layer, const lv_area_t *a, const lv_area_t *clip, lv_area_t r)
+{
+    r.x1 = LV_MAX(r.x1, clip->x1);
+    r.y1 = LV_MAX(r.y1, clip->y1);
+    r.x2 = LV_MIN(r.x2, clip->x2);
+    r.y2 = LV_MIN(r.y2, clip->y2);
+    if (r.x1 > r.x2 || r.y1 > r.y2) return;
+    layer->_clip_area = r;
+    draw_map_content(layer, a);
+    layer->_clip_area = *clip;
+}
+
 static void map_draw_cb(lv_event_t *e)
 {
-    if (!s_map) return;
     lv_obj_t *obj = lv_event_get_current_target_obj(e);
     lv_layer_t *layer = lv_event_get_layer(e);
     lv_area_t a;
     lv_obj_get_coords(obj, &a);
+    if (!s_map) {
+        lv_draw_rect_dsc_t bg;
+        lv_draw_rect_dsc_init(&bg);
+        bg.bg_color = lv_color_hex(COLOR_BG);
+        bg.bg_opa = LV_OPA_COVER;
+        lv_draw_rect(layer, &bg, &a);
+        return;
+    }
 
-    /* 順序同 IITC：底圖、field、link，portal 在最上面 */
-    draw_tiles(layer, &a);
-    draw_fields(layer, &a);
-    draw_links(layer, &a);
-    draw_portals(layer, &a);
+    const int32_t dx = (int32_t)lroundf(s_off_x - s_cache_ox);
+    const int32_t dy = (int32_t)lroundf(s_off_y - s_cache_oy);
+    if (!s_cache_valid || LV_ABS(dx) >= MAP_W || LV_ABS(dy) >= MAP_H) {
+        draw_map_content(layer, &a);
+        return;
+    }
+
+    /* 貼上快取，再補畫露出來的左右一條和上下一條（兩條不重疊，半透明的 field 才不會疊兩次） */
+    if (!ring_blit(layer, &a, dx, dy)) {
+        draw_map_content(layer, &a);
+        return;
+    }
+
+    const lv_area_t clip = layer->_clip_area;
+    int32_t x1 = a.x1, x2 = a.x2;   /* 上下那一條的左右範圍：扣掉左右那一條 */
+    if (dx > 0) {
+        draw_map_clipped(layer, &a, &clip, (lv_area_t){a.x1, a.y1, a.x1 + dx - 1, a.y2});
+        x1 = a.x1 + dx;
+    } else if (dx < 0) {
+        draw_map_clipped(layer, &a, &clip, (lv_area_t){a.x2 + dx + 1, a.y1, a.x2, a.y2});
+        x2 = a.x2 + dx;
+    }
+    if (dy > 0) {
+        draw_map_clipped(layer, &a, &clip, (lv_area_t){x1, a.y1, x2, a.y1 + dy - 1});
+    } else if (dy < 0) {
+        draw_map_clipped(layer, &a, &clip, (lv_area_t){x1, a.y2 + dy + 1, x2, a.y2});
+    }
 }
 
 /* ---------- 資訊面板 ---------- */
@@ -401,6 +1069,7 @@ static void panel_close_cb(lv_event_t *e)
     (void)e;
     s_selected[0] = '\0';
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+    cache_invalidate();
     lv_obj_invalidate(s_map_obj);
 }
 
@@ -435,6 +1104,7 @@ static void select_at(lv_point_t pt)
         s_selected[0] = '\0';
         lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
     }
+    cache_invalidate();
     lv_obj_invalidate(s_map_obj);
 }
 
@@ -447,17 +1117,29 @@ static void map_input_cb(lv_event_t *e)
     if (code == LV_EVENT_PRESSED) {
         s_dragging = false;
         s_drag_dist = 0;
+        s_pressed = true;
+        perf_set_pressed(true);
     } else if (code == LV_EVENT_PRESSING) {
         lv_point_t v;
         lv_indev_get_vect(indev, &v);
         if (v.x == 0 && v.y == 0) return;
+        perf_move();
         s_drag_dist += LV_ABS(v.x) + LV_ABS(v.y);
         if (s_drag_dist >= DRAG_MIN) s_dragging = true;
+        /* 拖曳一開始（或拖曳中收到新資料後）先用移動前的位置畫快取 */
+        if (s_dragging && !s_cache_valid) cache_render();
         s_off_x += v.x;
         s_off_y += v.y;
+        if (s_dragging) cache_scroll();
         lv_obj_invalidate(s_map_obj);
-    } else if (code == LV_EVENT_RELEASED) {
-        if (!s_dragging) {
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        const bool was_dragging = s_dragging;
+        s_dragging = false;
+        s_pressed = false;
+        perf_set_pressed(false);
+        if (was_dragging) {
+            cache_mark_stale();   /* 畫面不必重畫；靜止後在新位置重畫快取 */
+        } else if (code == LV_EVENT_RELEASED) {
             lv_point_t pt;
             lv_indev_get_point(indev, &pt);
             select_at(pt);
@@ -481,10 +1163,37 @@ static void zoom_fit_cb(lv_event_t *e)
 {
     (void)e;
     view_fit();
+    cache_invalidate();
     lv_obj_invalidate(s_map_obj);
 }
 
 /* ---------- 狀態列 ---------- */
+
+/* 圖磚下載好或換了來源：重畫地圖、更新出處（見 tiles_take_dirty 的說明） */
+static void tiles_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (!tiles_take_dirty()) return;
+    /* 不作廢快取：下載好的那幾格直接補畫進快取，拖曳中也馬上看得到 */
+    cache_patch_tiles();
+    cache_mark_stale();
+    char attr[sizeof(((tiles_source_t *)0)->attr)];
+    tiles_attribution(attr, sizeof(attr));
+    ui_set_attribution(attr);
+    lv_obj_invalidate(s_map_obj);
+}
+
+/* 畫面靜止 0.3 秒、沒人摸時，在目前的位置重畫快取，再用新快取重畫一次畫面（很快） */
+static void cache_idle_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (s_pressed || !s_map) return;
+    if (s_cache_valid && !s_cache_stale && s_cache_ox == s_off_x && s_cache_oy == s_off_y) return;
+    /* 0.8 秒：一下一下地拖時，兩次之間的空檔不要剛好開始重畫快取（要半秒，期間觸控會卡住） */
+    if (esp_timer_get_time() - s_last_change_us < 800 * 1000) return;
+    const bool was_valid = s_cache_valid;
+    if (cache_render() && was_valid) lv_obj_invalidate(s_map_obj);
+}
 
 static void status_timer_cb(lv_timer_t *t)
 {
@@ -548,11 +1257,26 @@ static lv_obj_t *make_button(lv_obj_t *parent, const char *text, lv_event_cb_t c
     return btn;
 }
 
+/* 每次重畫：從開始畫（RENDER_START，只在真的有東西要畫時才有）到送上螢幕（REFR_READY） */
+static void disp_event_cb(lv_event_t *e)
+{
+    static int64_t t0 = -1;
+    const lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_RENDER_START) {
+        t0 = esp_timer_get_time();
+    } else if (code == LV_EVENT_REFR_READY && t0 >= 0) {
+        perf_frame((uint32_t)(esp_timer_get_time() - t0));
+        t0 = -1;
+    }
+}
+
 void ui_create(void)
 {
+    lv_display_add_event_cb(lv_display_get_default(), disp_event_cb, LV_EVENT_RENDER_START, NULL);
+    lv_display_add_event_cb(lv_display_get_default(), disp_event_cb, LV_EVENT_REFR_READY, NULL);
     lv_obj_t *scr = lv_screen_active();
-    lv_obj_set_style_bg_color(scr, lv_color_hex(COLOR_BG), 0);
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    /* 畫面由狀態列和地圖整個蓋滿，不畫背景（地圖的底色由 map_draw_cb 畫，拖曳時省下全畫面填色） */
+    lv_obj_set_style_bg_opa(scr, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
     /* 狀態列 */
@@ -594,14 +1318,14 @@ void ui_create(void)
     lv_obj_remove_style_all(s_map_obj);
     lv_obj_set_pos(s_map_obj, 0, BAR_H);
     lv_obj_set_size(s_map_obj, MAP_W, MAP_H);
-    lv_obj_set_style_bg_color(s_map_obj, lv_color_hex(COLOR_BG), 0);
-    lv_obj_set_style_bg_opa(s_map_obj, LV_OPA_COVER, 0);
+
     lv_obj_remove_flag(s_map_obj, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_map_obj, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_map_obj, map_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
     lv_obj_add_event_cb(s_map_obj, map_input_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(s_map_obj, map_input_cb, LV_EVENT_PRESSING, NULL);
     lv_obj_add_event_cb(s_map_obj, map_input_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(s_map_obj, map_input_cb, LV_EVENT_PRESS_LOST, NULL);
 
     s_empty_label = lv_label_create(s_map_obj);
     lv_obj_set_style_text_font(s_empty_label, &lv_font_montserrat_20, 0);
@@ -661,6 +1385,8 @@ void ui_create(void)
     lv_obj_set_style_text_color(s_panel_body, lv_color_hex(COLOR_TEXT), 0);
 
     lv_timer_create(status_timer_cb, 1000, NULL);
+    lv_timer_create(tiles_timer_cb, 100, NULL);
+    lv_timer_create(cache_idle_cb, 100, NULL);
     status_timer_cb(NULL);
 }
 
@@ -678,6 +1404,8 @@ void ui_set_map(model_map_t *m)
         const bool same_view = old && old->lat_e6 == m->lat_e6 && old->lng_e6 == m->lng_e6 && old->zoom == m->zoom;
         s_map = m;
         s_map_time_us = esp_timer_get_time();
+        cache_invalidate();      /* 拖曳中收到新資料時，下一次移動前重畫快取 */
+        s_map_gen++;             /* field 圖層要重算 */
         if (!same_view) view_fit();
         if (m->selected[0] && !same_view) {
             strncpy(s_selected, m->selected, sizeof(s_selected) - 1);
@@ -706,6 +1434,106 @@ void ui_set_attribution(const char *text)
     }
 }
 
+/* ---------- 效能測試（GET /api/bench） ---------- */
+
+typedef struct {
+    int frames;
+    int full_ms, cache_ms, drag_ms;
+    int layer_ms[6];   /* 只畫背景、只畫圖磚、field、link、portal、名稱 */
+    int cache_layer_ms[6];
+    SemaphoreHandle_t done;
+} bench_t;
+
+static int refresh_ms(void)
+{
+    const int64_t t0 = esp_timer_get_time();
+    lv_refr_now(NULL);
+    return (int)((esp_timer_get_time() - t0) / 1000);
+}
+
+/* 在 LVGL 任務裡跑：模擬拖曳，比較每幀完整重畫和用快取的時間 */
+static void bench_cb(void *arg)
+{
+    bench_t *b = arg;
+    const float ox = s_off_x, oy = s_off_y;
+    int total = 0;
+
+    static const unsigned layers[6] = {0, LAYER_TILES, LAYER_FIELDS, LAYER_LINKS, LAYER_PORTALS, LAYER_LABELS};
+    for (int k = 0; k < 6; k++) {
+        s_layers = layers[k];
+        total = 0;
+        for (int i = 0; i < 3; i++) {
+            lv_obj_invalidate(s_map_obj);
+            total += refresh_ms();
+        }
+        b->layer_ms[k] = total / 3;
+    }
+    s_dragging = true;
+    for (int k = 0; k < 6; k++) {
+        s_layers = layers[k];
+        const int64_t c0 = esp_timer_get_time();
+        cache_render();
+        b->cache_layer_ms[k] = (int)((esp_timer_get_time() - c0) / 1000);
+    }
+    s_dragging = false;
+    s_cache_valid = false;
+    s_layers = LAYER_ALL;
+    total = 0;
+
+    s_dragging = false;
+    for (int i = 0; i < b->frames; i++) {
+        s_off_x += 4;
+        lv_obj_invalidate(s_map_obj);
+        total += refresh_ms();
+    }
+    b->full_ms = total / b->frames;
+
+    s_dragging = true;
+    s_cache_valid = false;
+    const int64_t t0 = esp_timer_get_time();
+    cache_render();
+    b->cache_ms = (int)((esp_timer_get_time() - t0) / 1000);
+    total = 0;
+    for (int i = 0; i < b->frames; i++) {
+        s_off_x -= 4;
+        const int64_t s0 = esp_timer_get_time();
+        cache_scroll();
+        total += (int)((esp_timer_get_time() - s0) / 1000);
+        lv_obj_invalidate(s_map_obj);
+        total += refresh_ms();
+    }
+    b->drag_ms = total / b->frames;
+
+    s_dragging = false;
+    s_cache_valid = false;
+    s_off_x = ox;
+    s_off_y = oy;
+    lv_obj_invalidate(s_map_obj);
+    xSemaphoreGive(b->done);
+}
+
+bool ui_bench(int frames, int *full_ms, int *cache_ms, int *drag_ms, int layer_ms[6], int cache_layer_ms[6])
+{
+    if (frames < 1) frames = 1;
+    bench_t b = {.frames = frames, .done = xSemaphoreCreateBinary()};
+    if (!b.done) return false;
+    bool ok = false;
+    if (lvgl_port_lock(1000)) {
+        ok = s_map && lv_async_call(bench_cb, &b) == LV_RESULT_OK;
+        lvgl_port_unlock();
+    }
+    if (ok) ok = xSemaphoreTake(b.done, pdMS_TO_TICKS(60000)) == pdTRUE;
+    vSemaphoreDelete(b.done);
+    if (ok) {
+        *full_ms = b.full_ms;
+        *cache_ms = b.cache_ms;
+        *drag_ms = b.drag_ms;
+        memcpy(layer_ms, b.layer_ms, sizeof(b.layer_ms));
+        memcpy(cache_layer_ms, b.cache_layer_ms, sizeof(b.cache_layer_ms));
+    }
+    return ok;
+}
+
 void ui_map_changed(void)
 {
     if (s_map_obj) lv_obj_invalidate(s_map_obj);
@@ -721,6 +1549,7 @@ void ui_set_portal(model_portal_detail_t *d)
         strncpy(s_selected, d->guid, sizeof(s_selected) - 1);
         s_selected[sizeof(s_selected) - 1] = '\0';
         panel_show();
+        cache_invalidate();
         lv_obj_invalidate(s_map_obj);
         lvgl_port_unlock();
     } else {

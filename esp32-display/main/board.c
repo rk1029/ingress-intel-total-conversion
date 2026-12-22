@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_lvgl_port.h"
+#include "perf.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -244,6 +245,14 @@ esp_err_t board_set_backlight(bool on)
     return ch422g_write_outputs(state);
 }
 
+static lv_indev_read_cb_t s_touch_read_orig;
+
+static void touch_read_wrap(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    s_touch_read_orig(indev, data);
+    perf_touch_read(data->state == LV_INDEV_STATE_PRESSED);
+}
+
 esp_err_t board_init(lv_display_t **out_disp, lv_indev_t **out_touch)
 {
     *out_disp = NULL;
@@ -300,6 +309,11 @@ esp_err_t board_init(lv_display_t **out_disp, lv_indev_t **out_touch)
     if (err == ESP_OK) {
         const lvgl_port_touch_cfg_t touch_cfg = {.disp = *out_disp, .handle = tp};
         *out_touch = lvgl_port_add_touch(&touch_cfg);
+        if (*out_touch) {
+            /* 包一層讀取函式，記下觸控讀取的頻率（/api/perf） */
+            s_touch_read_orig = lv_indev_get_read_cb(*out_touch);
+            lv_indev_set_read_cb(*out_touch, touch_read_wrap);
+        }
     }
     if (*out_touch == NULL) {
         ESP_LOGW(TAG, "觸控初始化失敗（%s），只有畫面可用", esp_err_to_name(err));

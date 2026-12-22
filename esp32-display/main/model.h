@@ -36,6 +36,7 @@ typedef struct {
     int32_t lat_e6;
     int32_t lng_e6;
     char *title;  /* 可能是空字串（IITC 還沒載入名稱） */
+    int16_t label_w, label_h;  /* 名稱在地圖上的大小；0 = 還沒量過（UI 第一次畫時才量） */
     char guid[MODEL_GUID_LEN];
 } model_portal_t;
 

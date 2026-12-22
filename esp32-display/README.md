@@ -28,6 +28,7 @@ IITC 是在 `intel.ingress.com` 網頁裡執行的 userscript，需要 Google �
 
 - 拖曳：平移地圖
 - 左下 `+`／`−`：縮放（每次 2 倍，圖磚才能 1:1 顯示）；`⌂`：回到 IITC 的畫面範圍
+- 縮放到 16 以上（同 IITC 的 portal-names plugin）時，Portal 下方顯示名稱；名稱重疊時先留選取中的和等級高的
 - 點 Portal：右側顯示等級、陣營、血量、共振器數量；在 IITC 選過的 Portal 會多顯示 Mod 和共振器
 - 上方狀態列：IP、各陣營 Portal 數、Link／Field 數、IITC 縮放等級、資料多久前更新
 
@@ -56,7 +57,25 @@ Windows 上找不到 openssl 時，會再到 Git for Windows 的安裝目錄找�
 python -m esptool --chip esp32s3 write_flash 0x310000 你的字型.ttf
 ```
 
-請使用授權允許散佈和嵌入的字型（例如 SIL OFL 授權的字型）。字級在 `menuconfig → IITC display → Font size` 設定。
+請使用授權允許散佈和嵌入的字型（例如 SIL OFL 授權的字型）。
+
+實測可用：Google Fonts 的 Noto Sans TC（`ofl/notosanstc/NotoSansTC[wght].ttf`，SIL OFL）。
+它是可變字型，預設字重是最細的 Thin，Tiny TTF 只畫預設字重；先用 fontTools 轉成 Medium 並拿掉用不到的表格（11.9 MB → 7.0 MB）：
+
+```sh
+pip install fonttools
+python - <<'PY'
+from fontTools.ttLib import TTFont
+from fontTools.varLib import instancer
+f = instancer.instantiateVariableFont(TTFont("NotoSansTC[wght].ttf"), {"wght": 500})
+for t in ["GSUB", "GPOS", "BASE", "GDEF", "vhea", "vmtx", "STAT", "gasp", "prep", "HVAR", "avar", "fvar", "gvar"]:
+    if t in f: del f[t]
+f.save("NotoSansTC-Medium.ttf")
+PY
+python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
+```
+
+`idf.py flash` 只寫程式，不會蓋掉字型。字級在 `menuconfig → IITC display → Font size` 設定。
 沒燒字型時，名稱中的中文會顯示成方框，其他功能照常。
 
 ## 在 IITC 裡設定
@@ -78,7 +97,7 @@ python -m esptool --chip esp32s3 write_flash 0x310000 你的字型.ttf
   網址取自 IITC 自己的 CartoDB 圖層，所以會帶上 IITC「API keys」頁面設定的 CARTO 金鑰。
 - 底圖回 HTTP 錯誤時（例如 CARTO 金鑰的每月額度用完時回 429），板子整張地圖改用
   **Esri World Dark Gray Base**（不需要金鑰），直到 plugin 送來不同的底圖或重開機。
-- 圖磚是 256×256 的 PNG 或 JPEG，下載後解碼成 RGB565，快取 20 張在 PSRAM。
+- 圖磚是 256×256 的 PNG 或 JPEG，下載後解碼成 RGB565，快取 16 張在 PSRAM。
   CartoDB 每次回應都關閉連線，每張圖磚都要重新做 TLS 握手，大約 0.6 秒；一個畫面約 12 張，第一次大約 8 秒。
 - 右下角顯示底圖出處，這是 CARTO、OpenStreetMap、Esri 的使用條件。
 
@@ -125,6 +144,33 @@ python -m esptool --chip esp32s3 write_flash 0x310000 你的字型.ttf
 `GET /api/status` 回傳收到的次數、距上次更新的毫秒數、剩餘記憶體和圖磚數（快取中、成功、失敗）。
 
 `GET /api/screenshot` 回傳目前畫面的 800×480 BMP，大約 750 KB（除錯用）。
+
+`GET /api/bench` 模擬拖曳，回傳每幀完整重畫、畫拖曳快取、用快取拖曳的毫秒數，以及各圖層單獨的時間（除錯用，量測時畫面會停幾秒）。
+
+`GET /api/perf?n=120` 回傳最近 n 秒（最多 120）每秒一筆的效能紀錄，可以先在板子上操作，事後再讀：
+
+| 欄位 | 意思 |
+|---|---|
+| `cpu` | 兩顆核心的使用率 %（LVGL 畫圖在 Core 1，Wi-Fi、HTTP、圖磚下載在 Core 0） |
+| `pressed`、`moves` | 這一秒有沒有手指按著地圖、收到幾次手指移動 |
+| `frames`、`frameAvgMs`、`frameMaxMs` | 這一秒重畫了幾次、平均和最長每次幾毫秒 |
+| `reads`、`touched`、`readGapMs` | 觸控讀了幾次、其中幾次有手指、兩次讀取最長隔幾毫秒 |
+| `scrolls`、`scrollMs` | 拖曳時平移快取的次數和總時間 |
+| `freeInternal`、`minInternal`、`freePsram` | 剩餘內部 RAM、內部 RAM 歷史最低值、剩餘 PSRAM |
+| `top` | 最忙的 4 個任務：名稱、佔一顆核心的 %、核心 |
+
+`GET /api/status` 另外有 `uptimeS`（開機秒數）和 `resetReason`（ESP-IDF 的 `esp_reset_reason_t`，1 是上電或燒錄），用來看有沒有當機重開。
+
+## 繪圖與效能
+
+- **拖曳快取**：整張地圖先畫成一張 800×440 的圖（PSRAM），拖曳時把它貼上畫面，只補畫新露出來的那一條。
+  快取是環形的，平移時只移動起點、不搬資料；每次手指移動就把新的窄條畫進快取，所以拖得再遠，每幀的工作量也只跟這次移動的距離有關。
+- 拖曳中補畫的窄條不畫 Portal 名稱（窄條邊上會被切到）；停止 0.8 秒後整張重畫快取，名稱就會補上。
+- 拖曳中才下載好的圖磚，會直接補畫進快取裡那一格，不用等放開手指。
+- **Field 和 Link** 自己光柵化成每個陣營一張 A8 圖（掃描線填三角形、Wu 反鋸齒線），再自己混進 RGB565 緩衝區；
+  **不縮放的圖磚**和**快取貼上畫面**也是自己逐列複製。交給 LVGL 畫時，不管裁切範圍多小，它都會處理整張圖，一條窄條就要幾十毫秒。
+- LVGL 的記憶體配置改成優先用 PSRAM（`main/lv_mem_psram.c`），中文名稱的字形快取才不會吃光內部 RAM。
+- 實測（約 800 個 Portal、850 條 Link、570 個 Field，z16）：拖曳時每秒處理 4–9 次手指移動，每幀 50–75 ms；靜止後整張重畫快取約 0.25 秒。
 
 ## 限制
 

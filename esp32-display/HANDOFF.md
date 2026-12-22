@@ -35,7 +35,10 @@ IITC（瀏覽器／IITC Mobile）
 | `main/server.c` | HTTPS 443 + HTTP 80，CORS 和 `Access-Control-Allow-Private-Network`；body 讀進 PSRAM（上限 1 MB）；在 Core 0 執行 |
 | `main/model.c/.h` | cJSON（hook 到 PSRAM）解析；座標在解析時就投影成「相對 IITC 中心的像素」，用 float 存 |
 | `main/geo.c/.h` | Web Mercator；Cohen–Sutherland 裁線、Sutherland–Hodgman 裁三角形（避免 LVGL 整數座標溢位） |
-| `main/ui.c/.h` | 狀態列、地圖（`LV_EVENT_DRAW_MAIN` 自己畫）、縮放按鈕、Portal 資訊面板 |
+| `main/ui.c/.h` | 狀態列、地圖（`LV_EVENT_DRAW_MAIN` 自己畫）、縮放按鈕、Portal 資訊面板；拖曳快取、Field／Link 光柵化、效能測試 |
+| `main/tiles.c/.h` | 底圖圖磚下載、解碼、LRU 快取（16 張，PSRAM）；主要來源失敗時改用備用來源 |
+| `main/perf.c/.h` | 每秒一筆的效能紀錄（CPU、任務、重畫、觸控讀取、記憶體），保留 120 秒，給 `GET /api/perf` |
+| `main/lv_mem_psram.c` | LVGL 的記憶體配置（`LV_USE_CUSTOM_MALLOC`）：優先 PSRAM |
 | `main/font.c/.h` | 從 `font` 分割區 mmap .ttf，用 LVGL Tiny TTF 載入；沒有字型時退回 Montserrat |
 | `main/CMakeLists.txt` | 第一次建置時用 openssl 產生自簽憑證到 `main/certs/`（已 gitignore） |
 | `partitions.csv` | nvs、phy、factory 3 MB、font 0x310000 起 12.9 MB |
@@ -61,7 +64,6 @@ IITC（瀏覽器／IITC Mobile）
 - **自簽憑證的使用體驗**：每個瀏覽器都要先打開一次 `https://<IP>/` 接受憑證。另一個做法是讓板子用使用者自己的 CA 簽發的憑證。
 - **Chrome 的區網存取限制**仍在演進：目前送 `text/plain` 避開預檢，server 也回應 OPTIONS 和 `Access-Control-Allow-Private-Network`。
 - 不處理跨換日線的 Link／Field。
-- 拖曳時每一幀都重畫整個地圖，元素多時可能變慢。可以改成拖曳中只畫 Link／Portal，或改用 canvas 快取。
 - Wi-Fi 帳密在編譯時固定。可以參考 diguaqiu 的 `net.c`（NVS 儲存、掃描、螢幕鍵盤）改成在板子上設定。
 - 在板子上點 Portal 不會回傳給 IITC，資料只有 IITC → 板子單向。
 - 底圖圖磚每張都要重新做 TLS 握手（CartoDB、Esri 都回 `Connection: close`），一張約 0.6 秒。
@@ -72,7 +74,7 @@ IITC（瀏覽器／IITC Mobile）
 
 - 在板子上設定 Wi-Fi（移植 diguaqiu 的 `net.c` 和 `ui_settings`）。
 - 板子 → IITC 雙向：plugin 輪詢 `GET /api/events`，在板子上點 Portal 時，IITC 跟著選取。
-- 縮放到一定程度時顯示 Portal 名稱。
+- 圖磚下載：每張都要重新 TLS 握手（約 0.6 秒）。可以試著同時開兩條下載，或換成保留連線的圖磚來源。
 
 ## 6.5 後續已完成（2026-12-22，在 macOS + ESP-IDF v5.3 上）
 
@@ -80,6 +82,14 @@ IITC（瀏覽器／IITC Mobile）
 - `GET /api/screenshot`：回傳畫面的 BMP，不用看實機也能確認畫面。
 - 底圖：`main/tiles.c` 下載、解碼（LVGL 內附的 lodepng、TJpgDec）、快取圖磚；縮放改成 2 的次方，圖磚 1:1 顯示。
   注意 LVGL 改過的 lodepng 輸出的是 `lv_draw_buf_t`，不是一般的像素陣列。
+- 中文 Portal 名稱：Noto Sans TC 轉成 Medium 靜態字型燒到 `font` 分割區（步驟見 README）；縮放 16 以上時地圖上顯示名稱。
+- 拖曳效能（細節見 README「繪圖與效能」）。量測時學到的：
+  - LVGL 9.2 軟體繪圖畫大三角形、長斜線，以及有裁切的大張圖時，會處理整個外框或整張圖，不管裁切範圍多小。
+    所以 Field／Link、不縮放的圖磚、快取貼上畫面都改成自己寫緩衝區；寫之前要先 `layer_flush()`，把已經排好的 LVGL 工作做完，順序才對。
+  - 拖曳快取一開始不更新，窄條會隨拖曳距離越變越寬，越拖越慢；改成每次移動都把窄條畫進快取（環形，不搬資料）。
+  - `memmove` 遇到重疊的區域時，在 PSRAM 上非常慢。
+  - 圖磚下載任務不能拿 LVGL 的鎖（重畫要好幾秒時會逾時，之後就不再要求新圖磚），改成設旗標、由 UI 的計時器處理。
+  - 用 `GET /api/perf` 看真實拖曳時的數字，比 `GET /api/bench` 的模擬可靠（模擬每幀只拖 4 像素）。
 
 ## 7. 建置環境備註
 

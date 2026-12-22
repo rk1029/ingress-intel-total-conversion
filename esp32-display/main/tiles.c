@@ -7,7 +7,6 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
-#include "esp_lvgl_port.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -15,12 +14,11 @@
 #include "freertos/task.h"
 #include "libs/lodepng/lodepng.h"
 #include "libs/tjpgd/tjpgd.h"
-#include "ui.h"
 
 static const char *TAG = "tiles";
 
-/* 800×440 的地圖最多同時看到 5×3 = 15 張，再多留幾張給來回拖曳和上一級的圖磚 */
-#define CACHE_TILES     20
+/* 800×440 的地圖最多同時看到 5×3 = 15 張（一般是 4×3）；PSRAM 還要留給拖曳快取和 field 圖層 */
+#define CACHE_TILES     16
 #define TILE_BYTES      (TILES_PX * TILES_PX * 2)
 #define MAX_DOWNLOAD    (256 * 1024)
 #define QUEUE_LEN       24
@@ -59,6 +57,9 @@ static uint32_t s_gen;
 static tiles_source_t s_src[2];
 static int s_active;
 static unsigned s_loaded, s_failed;
+/* 有新圖磚或換了來源，地圖要重畫。不在下載任務裡拿 LVGL 鎖：地圖很密時一次重畫要好幾秒，
+ * 拿不到鎖就不會重畫，也就不會再要新的圖磚，整個停住（實測）。由 UI 的計時器來看這個旗標。 */
+static bool s_dirty;
 
 /* 以下只在下載任務裡用 */
 static uint8_t *s_dl;
@@ -189,6 +190,16 @@ const lv_image_dsc_t *tiles_get(int z, int x, int y, bool request)
 out:
     xSemaphoreGive(s_lock);
     return img;
+}
+
+bool tiles_take_dirty(void)
+{
+    if (!s_lock) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool dirty = s_dirty;
+    s_dirty = false;
+    xSemaphoreGive(s_lock);
+    return dirty;
 }
 
 void tiles_stats(unsigned *cached, unsigned *loaded, unsigned *failed)
@@ -472,23 +483,14 @@ static void tiles_task(void *arg)
             s_failed++;
         }
         /* 主要來源回 HTTP 錯誤（金鑰額度用完、要金鑰、被擋）：整張地圖改用替代來源 */
-        bool switched = false;
-        char attr[sizeof(s_src[0].attr)] = "";
         if (!ok && status >= 400 && active == 0 && s_active == 0 && gen == s_gen && s_src[1].url[0]) {
             s_active = 1;
             flush_locked();
-            switched = true;
-            memcpy(attr, s_src[1].attr, sizeof(attr));
+            s_dirty = true;
             ESP_LOGW(TAG, "base map answered HTTP %d: switching to %s", status, s_src[1].url);
         }
+        if (still && ok) s_dirty = true;
         xSemaphoreGive(s_lock);
-
-        if ((switched || (still && ok)) && lvgl_port_lock(1000)) {
-            if (switched) ui_set_attribution(attr);
-            if (ok) lv_image_cache_drop(&t->dsc);
-            ui_map_changed();
-            lvgl_port_unlock();
-        }
     }
 }
 

@@ -19,6 +19,9 @@ const lv_font_t *font_text(void);
 /** 大字（面板標題） */
 const lv_font_t *font_title(void);
 
+/** 地圖上的 Portal 名稱（比內文小一點） */
+const lv_font_t *font_label(void);
+
 /** 是否有載入 TrueType 字型 */
 bool font_has_ttf(void);
 

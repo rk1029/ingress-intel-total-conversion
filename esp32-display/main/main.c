@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "model.h"
 #include "nvs_flash.h"
+#include "perf.h"
 #include "server.h"
 #include "tiles.h"
 #include "ui.h"
@@ -52,6 +53,7 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(120));
     ESP_ERROR_CHECK(board_set_backlight(true));
 
+    perf_init();
     tiles_init();
     server_start();
 

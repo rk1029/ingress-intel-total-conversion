@@ -23,7 +23,10 @@ if(NOT EXISTS "${CERT_FILE}" OR NOT EXISTS "${KEY_FILE}")
 endif()
 
 idf_component_register(
-    SRCS "main.c" "board.c" "wifi.c" "server.c" "model.c" "font.c" "ui.c" "geo.c" "tiles.c"
+    SRCS "main.c" "board.c" "wifi.c" "server.c" "model.c" "font.c" "ui.c" "geo.c" "tiles.c" "lv_mem_psram.c" "perf.c"
     INCLUDE_DIRS "."
     REQUIRES esp_https_server esp_http_server esp_wifi esp_netif nvs_flash json esp_partition esp_timer esp_lcd driver esp_http_client mbedtls
     EMBED_TXTFILES "certs/servercert.pem" "certs/prvtkey.pem")
+
+# lv_mem_psram.c 只被 LVGL 呼叫：強迫連結器把它拉進來，不然會用不到而被丟掉（undefined reference）
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-u lv_malloc_core")

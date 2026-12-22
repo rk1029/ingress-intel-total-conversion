@@ -7,10 +7,12 @@
 #include "esp_http_server.h"
 #include "esp_https_server.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_lvgl_port.h"
 #include "board.h"
 #include "model.h"
+#include "perf.h"
 #include "tiles.h"
 #include "ui.h"
 
@@ -133,16 +135,17 @@ static esp_err_t portal_post_handler(httpd_req_t *req)
 
 static esp_err_t status_handler(httpd_req_t *req)
 {
-    char buf[260];
+    char buf[320];
     const int64_t now = esp_timer_get_time() / 1000;
     unsigned tiles_cached, tiles_loaded, tiles_failed;
     tiles_stats(&tiles_cached, &tiles_loaded, &tiles_failed);
     snprintf(buf, sizeof(buf),
              "{\"v\":%d,\"maps\":%u,\"portals\":%u,\"lastAgoMs\":%lld,\"freePsram\":%u,\"freeInternal\":%u,"
-             "\"tiles\":{\"cached\":%u,\"loaded\":%u,\"failed\":%u}}",
+             "\"tiles\":{\"cached\":%u,\"loaded\":%u,\"failed\":%u},\"uptimeS\":%lld,\"resetReason\":%d}",
              MODEL_PROTOCOL_VERSION, s_map_count, s_portal_count, s_last_ms < 0 ? -1LL : (long long)(now - s_last_ms),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), tiles_cached, tiles_loaded, tiles_failed);
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), tiles_cached, tiles_loaded, tiles_failed,
+             (long long)(now / 1000), (int)esp_reset_reason());
     add_cors(req);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
@@ -151,11 +154,15 @@ static esp_err_t status_handler(httpd_req_t *req)
 /*
  * GET /api/screenshot：目前畫面的 BMP（RGB565 BI_BITFIELDS、由上而下），約 750 KB。
  * 拿 LVGL 鎖把 framebuffer 複製到 PSRAM，再放開鎖慢慢送，不卡住畫面。
+ * PSRAM 零碎、配置不到一整張時，改成每 20 行拿一次鎖複製再送（畫面在送的途中變了，截圖可能有接縫）。
  */
 static esp_err_t screenshot_handler(httpd_req_t *req)
 {
     const size_t w = BOARD_LCD_H_RES, h = BOARD_LCD_V_RES, size = w * h * 2;
+    const size_t chunk = w * 2 * 20; /* 一次 20 行 */
     uint16_t *copy = heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    const bool whole = copy != NULL;
+    if (!copy) copy = heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM);
     if (!copy) {
         return send_error(req, "500 Internal Server Error", "out of memory");
     }
@@ -163,7 +170,7 @@ static esp_err_t screenshot_handler(httpd_req_t *req)
     if (lvgl_port_lock(1000)) {
         const uint16_t *fb = board_screen_fb();
         if (fb) {
-            memcpy(copy, fb, size);
+            if (whole) memcpy(copy, fb, size);
             ok = true;
         }
         lvgl_port_unlock();
@@ -198,15 +205,58 @@ static esp_err_t screenshot_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "image/bmp");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     esp_err_t err = httpd_resp_send_chunk(req, (const char *)hdr, sizeof(hdr));
-    const size_t chunk = w * 2 * 20; /* 一次 20 行 */
     for (size_t pos = 0; err == ESP_OK && pos < size; pos += chunk) {
-        err = httpd_resp_send_chunk(req, (const char *)copy + pos, size - pos < chunk ? size - pos : chunk);
+        const size_t n = size - pos < chunk ? size - pos : chunk;
+        if (whole) {
+            err = httpd_resp_send_chunk(req, (const char *)copy + pos, n);
+            continue;
+        }
+        bool got = false;
+        if (lvgl_port_lock(1000)) {
+            const uint8_t *fb = (const uint8_t *)board_screen_fb();
+            if (fb) {
+                memcpy(copy, fb + pos, n);
+                got = true;
+            }
+            lvgl_port_unlock();
+        }
+        err = got ? httpd_resp_send_chunk(req, (const char *)copy, n) : ESP_FAIL;
     }
     if (err == ESP_OK) {
         err = httpd_resp_send_chunk(req, NULL, 0);
     }
     free(copy);
     return err;
+}
+
+/* GET /api/bench：模擬拖曳，量重畫時間（除錯用，量測時畫面會停住幾秒） */
+static esp_err_t bench_handler(httpd_req_t *req)
+{
+    int full_ms = 0, cache_ms = 0, drag_ms = 0, l[6] = {0}, c[6] = {0};
+    if (!ui_bench(10, &full_ms, &cache_ms, &drag_ms, l, c)) {
+        return send_error(req, "503 Service Unavailable", "no map yet");
+    }
+    char buf[420];
+    snprintf(buf, sizeof(buf),
+             "{\"frames\":10,\"fullMs\":%d,\"cacheRenderMs\":%d,\"dragMs\":%d,"
+             "\"onlyMs\":{\"bg\":%d,\"tiles\":%d,\"fields\":%d,\"links\":%d,\"portals\":%d,\"labels\":%d},"
+             "\"cacheOnlyMs\":{\"bg\":%d,\"tiles\":%d,\"fields\":%d,\"links\":%d,\"portals\":%d,\"labels\":%d}}",
+             full_ms, cache_ms, drag_ms, l[0], l[1], l[2], l[3], l[4], l[5], c[0], c[1], c[2], c[3], c[4], c[5]);
+    add_cors(req);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, buf);
+}
+
+/* GET /api/perf?n=30：最近 n 秒的效能紀錄 */
+static esp_err_t perf_handler(httpd_req_t *req)
+{
+    int n = 30;
+    char query[32], val[8];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "n", val, sizeof(val)) == ESP_OK) {
+        n = atoi(val);
+    }
+    return perf_send_json(req, n);
 }
 
 static esp_err_t index_handler(httpd_req_t *req)
@@ -232,6 +282,8 @@ static void register_handlers(httpd_handle_t h)
         {.uri = "/api/portal", .method = HTTP_POST, .handler = portal_post_handler},
         {.uri = "/api/status", .method = HTTP_GET, .handler = status_handler},
         {.uri = "/api/screenshot", .method = HTTP_GET, .handler = screenshot_handler},
+        {.uri = "/api/bench", .method = HTTP_GET, .handler = bench_handler},
+        {.uri = "/api/perf", .method = HTTP_GET, .handler = perf_handler},
         {.uri = "/api/*", .method = HTTP_OPTIONS, .handler = options_handler},
         {.uri = "/", .method = HTTP_GET, .handler = index_handler},
     };

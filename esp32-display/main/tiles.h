@@ -53,6 +53,12 @@ void tiles_frame_begin(void);
  */
 const lv_image_dsc_t *tiles_get(int z, int x, int y, bool request);
 
+/**
+ * 下載任務有新圖磚、或換成替代來源時為 true（讀了就清掉）。UI 用計時器定期呼叫，
+ * true 時重畫地圖並更新出處。
+ */
+bool tiles_take_dirty(void);
+
 /** 給 /api/status：快取中的圖磚數、成功和失敗的下載次數。 */
 void tiles_stats(unsigned *cached, unsigned *loaded, unsigned *failed);
 
