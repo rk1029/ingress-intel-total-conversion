@@ -174,37 +174,65 @@ static struct {
 /* 這次要更新的範圍（地圖物件座標，含邊界）：整張，或拖曳時新露出來的窄條。只寫這個範圍裡的像素 */
 static int s_rx0, s_ry0, s_rx1 = MAP_W - 1, s_ry1 = MAP_H - 1;
 
-/* 掃描線填三角形：像素中心在三角形裡的才算（共用的邊只算一次，相鄰的 field 不會疊出一條深色線） */
-static void raster_triangle(uint8_t *buf, geo_pt_t p0, geo_pt_t p1, geo_pt_t p2)
+/* 窄直條用的對調暫存區（見 field_layer_build）：一次最多拖 64 像素寬 */
+#define TR_MAX (64 * MAP_H)
+static uint8_t *s_tr_buf[TEAM_COUNT];
+
+/* 點都在三角形 abc 裡（含邊上） */
+static bool tri_contains_all(geo_pt_t a, geo_pt_t b, geo_pt_t c, const geo_pt_t *pts, int n)
 {
-    const float ymin = fminf(p0.y, fminf(p1.y, p2.y));
-    const float ymax = fmaxf(p0.y, fmaxf(p1.y, p2.y));
+    const float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (area == 0.0f) return false;
+    for (int i = 0; i < n; i++) {
+        const geo_pt_t p = pts[i];
+        const float d0 = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        const float d1 = (c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x);
+        const float d2 = (a.x - c.x) * (p.y - c.y) - (a.y - c.y) * (p.x - c.x);
+        if (area > 0 ? (d0 < 0 || d1 < 0 || d2 < 0) : (d0 > 0 || d1 > 0 || d2 > 0)) return false;
+    }
+    return true;
+}
+
+/*
+ * 掃描線填三角形：像素中心在三角形裡的才算（共用的邊只算一次，相鄰的 field 不會疊出一條深色線）。
+ * 每一列只記起點 +1、終點的下一格 -1（uint8 取 256 的餘數），field_layer_build 最後逐列累加，
+ * 就得到每個像素被幾個 field 蓋住。這樣不管三角形多大，每一列都只寫兩個位元組；
+ * 放大到 z17 以上時，幾百個大 field 都蓋住大半個畫面，逐點加要好幾秒（實測）。
+ * 疊超過 255 層才會算錯（取餘數），實際上不會發生。
+ * buf 只放範圍 (rx0, ry0)–(rx1, ry1) 裡的像素，每列 stride 個位元組，緊密排列：
+ * 小範圍會落在連續的幾 KB 裡，不會每一列都打到 PSRAM 的不同地方。
+ */
+static void raster_triangle(uint8_t *buf, int stride, geo_pt_t p0, geo_pt_t p1, geo_pt_t p2, int rx0, int ry0,
+                            int rx1, int ry1)
+{
+    /* 依 y 排序：v0 最上面 */
+    geo_pt_t t;
+    if (p1.y < p0.y) t = p0, p0 = p1, p1 = t;
+    if (p2.y < p1.y) t = p1, p1 = p2, p2 = t;
+    if (p1.y < p0.y) t = p0, p0 = p1, p1 = t;
     const float xmin = fminf(p0.x, fminf(p1.x, p2.x));
     const float xmax = fmaxf(p0.x, fmaxf(p1.x, p2.x));
-    if (xmax < s_rx0 || xmin > s_rx1 + 1 || ymax < s_ry0 || ymin > s_ry1 + 1) return;
-    int y0 = (int)ceilf(ymin - 0.5f), y1 = (int)ceilf(ymax - 0.5f) - 1;
-    if (y0 < s_ry0) y0 = s_ry0;
-    if (y1 > s_ry1) y1 = s_ry1;
-    const geo_pt_t e[3][2] = {{p0, p1}, {p1, p2}, {p2, p0}};
+    if (xmax < rx0 || xmin > rx1 + 1 || p2.y < ry0 || p0.y > ry1 + 1) return;
+    if (p2.y - p0.y <= 0.0f) return;
+    int y0 = (int)ceilf(p0.y - 0.5f), y1 = (int)ceilf(p2.y - 0.5f) - 1;
+    if (y0 < ry0) y0 = ry0;
+    if (y1 > ry1) y1 = ry1;
+    /* 長邊 p0→p2，短邊 p0→p1（p1 以上）和 p1→p2（p1 以下）的斜率 dx/dy */
+    const float k02 = (p2.x - p0.x) / (p2.y - p0.y);
+    const float k01 = p1.y > p0.y ? (p1.x - p0.x) / (p1.y - p0.y) : 0.0f;
+    const float k12 = p2.y > p1.y ? (p2.x - p1.x) / (p2.y - p1.y) : 0.0f;
     for (int y = y0; y <= y1; y++) {
         const float yc = y + 0.5f;
-        float xs[2];
-        int n = 0;
-        for (int k = 0; k < 3 && n < 2; k++) {
-            const geo_pt_t a = e[k][0], b = e[k][1];
-            if ((a.y <= yc && yc < b.y) || (b.y <= yc && yc < a.y)) {
-                xs[n++] = a.x + (yc - a.y) * (b.x - a.x) / (b.y - a.y);
-            }
-        }
-        if (n < 2) continue;
-        const float xl = fminf(xs[0], xs[1]), xr = fmaxf(xs[0], xs[1]);
+        const float xa = p0.x + (yc - p0.y) * k02;
+        const float xb = yc < p1.y ? p0.x + (yc - p0.y) * k01 : p1.x + (yc - p1.y) * k12;
+        const float xl = fminf(xa, xb), xr = fmaxf(xa, xb);
         int x0 = (int)ceilf(xl - 0.5f), x1 = (int)ceilf(xr - 0.5f) - 1;
-        if (x0 < s_rx0) x0 = s_rx0;
-        if (x1 > s_rx1) x1 = s_rx1;
-        uint8_t *row = buf + (size_t)y * MAP_W;
-        for (int x = x0; x <= x1; x++) {
-            if (row[x] < FIELD_MAX_OVERLAP) row[x]++;
-        }
+        if (x0 < rx0) x0 = rx0;
+        if (x1 > rx1) x1 = rx1;
+        if (x0 > x1) continue;
+        uint8_t *row = buf + (size_t)(y - ry0) * stride - rx0;
+        row[x0]++;
+        if (x1 + 1 <= rx1) row[x1 + 1]--;
     }
 }
 
@@ -263,7 +291,9 @@ static void raster_line(uint8_t *buf, geo_pt_t a, geo_pt_t b)
  * 更新 field／link 圖層裡 r 這個範圍（地圖物件座標）。整張地圖時記下檢視，檢視沒變就沿用；
  * 只更新一部分（拖曳時的窄條）時，其他地方是舊的，所以下次整張重畫時一定重算。
  */
-static bool s_strip_mode;   /* 拖曳中補畫窄條：不畫名稱（接縫會切到，靜止後整張重畫時再畫） */
+static bool s_strip_mode;         /* 拖曳中補畫窄條：不畫名稱（接縫會切到，靜止後整張重畫時再畫） */
+static bool s_prof;               /* 效能測試的分層計時 */
+static unsigned s_prof_us[6];     /* 底色、圖磚、field、link、portal、名稱 */
 
 static bool field_layer_build(const lv_area_t *r)
 {
@@ -277,7 +307,13 @@ static bool field_layer_build(const lv_area_t *r)
     s_rx1 = LV_MIN(MAP_W - 1, r->x2);
     s_ry1 = LV_MIN(MAP_H - 1, r->y2);
     if (s_rx0 > s_rx1 || s_ry0 > s_ry1) return false;
-    const int w = s_rx1 - s_rx0 + 1;
+    const int w = s_rx1 - s_rx0 + 1, h = s_ry1 - s_ry0 + 1;
+    /*
+     * 三角形一列一列畫，每一列的計算是固定成本。左右拖曳時新露出來的是又窄又高的直條
+     * （4×440），每個三角形要算 440 列，幾百個大 field 一條就要 150 ms（實測）。
+     * 這種時候把 x、y 對調，改成一欄一欄畫（只有 4 欄），畫進另一塊暫存區再轉回來。
+     */
+    const bool tr = w < h && (size_t)w * h <= TR_MAX;
 
     bool need[TEAM_COUNT] = {false};
     for (size_t i = 0; i < s_map->field_count; i++) need[s_map->fields[i].team] = true;
@@ -295,13 +331,35 @@ static bool field_layer_build(const lv_area_t *r)
                 .data = s_field_buf[t],
             };
         }
-        for (int y = s_ry0; y <= s_ry1; y++) memset(s_field_buf[t] + (size_t)y * MAP_W + s_rx0, 0, w);
+        if (tr && !s_tr_buf[t]) {
+            s_tr_buf[t] = heap_caps_malloc(TR_MAX, MALLOC_CAP_SPIRAM);
+            if (!s_tr_buf[t]) return false;
+        }
+        memset(tr ? s_tr_buf[t] : s_field_buf[t], 0, (size_t)w * h);   /* 緊密排列的暫存區 */
         s_field_used[t] = true;
     }
 
+    /*
+     * 整個範圍都在三角形裡的 field（放大時很常見：好幾層大 field 蓋滿畫面）不逐點畫，
+     * 只把這個陣營整片的疊加層數加一，套透明度時再加上。範圍的四個角（像素中心）都在三角形裡，
+     * 三角形是凸的，所以範圍裡每個像素中心都在裡面，結果和逐點畫一樣。
+     */
+    int base[TEAM_COUNT] = {0};
+    const geo_pt_t corners[4] = {{s_rx0 + 0.5f, s_ry0 + 0.5f}, {s_rx1 + 0.5f, s_ry0 + 0.5f},
+                                 {s_rx0 + 0.5f, s_ry1 + 0.5f}, {s_rx1 + 0.5f, s_ry1 + 0.5f}};
     for (size_t i = 0; i < s_map->field_count; i++) {
         const model_field_t *f = &s_map->fields[i];
-        raster_triangle(s_field_buf[f->team], to_screen(f->p[0]), to_screen(f->p[1]), to_screen(f->p[2]));
+        const geo_pt_t a = to_screen(f->p[0]), b = to_screen(f->p[1]), c = to_screen(f->p[2]);
+        if (tri_contains_all(a, b, c, corners, 4)) {
+            base[f->team]++;
+            continue;
+        }
+        if (tr) {
+            raster_triangle(s_tr_buf[f->team], h, (geo_pt_t){a.y, a.x}, (geo_pt_t){b.y, b.x}, (geo_pt_t){c.y, c.x},
+                            s_ry0, s_rx0, s_ry1, s_rx1);
+        } else {
+            raster_triangle(s_field_buf[f->team], w, a, b, c, s_rx0, s_ry0, s_rx1, s_ry1);
+        }
     }
 
     /* 被 n 個 field 蓋到的透明度：同 n 層 20% 的半透明疊起來 */
@@ -313,9 +371,39 @@ static bool field_layer_build(const lv_area_t *r)
     }
     for (int t = 0; t < TEAM_COUNT; t++) {
         if (!s_field_used[t]) continue;
-        for (int y = s_ry0; y <= s_ry1; y++) {
-            uint8_t *p = s_field_buf[t] + (size_t)y * MAP_W + s_rx0;
-            for (int x = 0; x < w; x++) p[x] = lut[p[x]];
+        const int bt = base[t];
+        uint8_t *const buf = s_field_buf[t];
+        if (tr) {
+            /* 對調過的暫存區：每一欄是畫面上的一直行，沿著 y 累加 */
+            for (int x = 0; x < w; x++) {
+                const uint8_t *src = s_tr_buf[t] + (size_t)x * h;
+                uint8_t *dst = buf + (size_t)s_ry0 * MAP_W + s_rx0 + x;
+                uint8_t acc = 0;
+                for (int y = 0; y < h; y++, dst += MAP_W) {
+                    acc += src[y];
+                    const int n = acc + bt;
+                    *dst = lut[n > FIELD_MAX_OVERLAP ? FIELD_MAX_OVERLAP : n];
+                }
+            }
+            continue;
+        }
+        /*
+         * 逐列累加 raster_triangle 記下的起點／終點，得到每個像素的層數，換成透明度，
+         * 再從緊密的暫存區搬回整張圖的位置（同一塊記憶體）。目的地永遠不在來源前面，
+         * 所以從最後一列、每列從右往左做，就不會蓋掉還沒讀的資料。範圍外的內容不會再用到
+         * （只有這個範圍會貼到畫面上，整張圖的快取 s_field_key 也只在整張畫時才有效）。
+         */
+        for (int y = s_ry1; y >= s_ry0; y--) {
+            const uint8_t *src = buf + (size_t)(y - s_ry0) * w;
+            uint8_t acc = 0;
+            for (int x = 0; x < w; x++) acc += src[x];   /* 這一列最右邊的層數 */
+            uint8_t *dst = buf + (size_t)y * MAP_W + s_rx0;
+            for (int x = w - 1; x >= 0; x--) {
+                const uint8_t d = src[x];
+                const int n = acc + bt;
+                dst[x] = lut[n > FIELD_MAX_OVERLAP ? FIELD_MAX_OVERLAP : n];
+                acc -= d;
+            }
         }
     }
 
@@ -530,10 +618,36 @@ static bool blit_tile(lv_layer_t *layer, const lv_image_dsc_t *img, int32_t x, i
     return true;
 }
 
+/*
+ * 整數倍放大的圖磚（超過來源最大縮放等級、或用上一級的圖磚頂著時）：每個像素複製成 k×k，
+ * 只處理裁切範圍裡的部分。交給 LVGL 縮放時非常慢（實測 z17 完整重畫要 3 秒多）。
+ * 目標或圖磚不是 RGB565 時回傳 false。
+ */
+static bool blit_tile_scaled(lv_layer_t *layer, const lv_image_dsc_t *img, int32_t x, int32_t y, int k)
+{
+    lv_draw_buf_t *db = layer->draw_buf;
+    if (!db || db->header.cf != LV_COLOR_FORMAT_RGB565 || img->header.cf != LV_COLOR_FORMAT_RGB565) return false;
+    const lv_area_t *c = &layer->_clip_area;
+    const int32_t x1 = LV_MAX(c->x1, x), y1 = LV_MAX(c->y1, y);
+    const int32_t x2 = LV_MIN(c->x2, x + (int32_t)img->header.w * k - 1);
+    const int32_t y2 = LV_MIN(c->y2, y + (int32_t)img->header.h * k - 1);
+    if (x1 > x2 || y1 > y2) return true;
+    layer_flush(layer);   /* 底色要先畫好，不然會蓋掉圖磚 */
+    const uint32_t sstride = img->header.stride ? img->header.stride : img->header.w * 2;
+    const uint32_t dstride = db->header.stride;
+    for (int32_t yy = y1; yy <= y2; yy++) {
+        const uint16_t *src = (const uint16_t *)(img->data + (size_t)((yy - y) / k) * sstride);
+        uint16_t *dst = (uint16_t *)(db->data + (size_t)(yy - layer->buf_area.y1) * dstride) + (x1 - layer->buf_area.x1);
+        for (int32_t xx = x1; xx <= x2; xx++) *dst++ = src[(xx - x) / k];
+    }
+    return true;
+}
+
 static void draw_tile(lv_layer_t *layer, const lv_image_dsc_t *img, int32_t x, int32_t y, double scale)
 {
     const int32_t s = (int32_t)lround(scale * LV_SCALE_NONE);
     if (s == LV_SCALE_NONE && blit_tile(layer, img, x, y)) return;
+    if (s > LV_SCALE_NONE && s % LV_SCALE_NONE == 0 && blit_tile_scaled(layer, img, x, y, s / LV_SCALE_NONE)) return;
     lv_draw_image_dsc_t dsc;
     lv_draw_image_dsc_init(&dsc);
     dsc.src = img;
@@ -737,11 +851,35 @@ static void draw_map_content(lv_layer_t *layer, const lv_area_t *a)
 
     /* 順序同 IITC：底圖、field、link，portal 在最上面 */
     s_vector_drawn = false;
-    if (s_layers & LAYER_TILES) draw_tiles(layer, a);
-    if (s_layers & LAYER_FIELDS) draw_fields(layer, a);
-    if (s_layers & LAYER_LINKS) draw_links(layer, a);
-    if (s_layers & LAYER_PORTALS) draw_portals(layer, a);
-    if ((s_layers & LAYER_LABELS) && !s_strip_mode) draw_labels(layer, a);
+    if (!s_prof) {
+        if (s_layers & LAYER_TILES) draw_tiles(layer, a);
+        if (s_layers & LAYER_FIELDS) draw_fields(layer, a);
+        if (s_layers & LAYER_LINKS) draw_links(layer, a);
+        if (s_layers & LAYER_PORTALS) draw_portals(layer, a);
+        if ((s_layers & LAYER_LABELS) && !s_strip_mode) draw_labels(layer, a);
+        return;
+    }
+    /* 效能測試的分層計時：每層畫完馬上執行 */
+    int64_t t = esp_timer_get_time();
+#define PROF(k)                                         \
+    do {                                                \
+        layer_flush(layer);                             \
+        const int64_t t2 = esp_timer_get_time();        \
+        s_prof_us[k] += (unsigned)(t2 - t);             \
+        t = t2;                                         \
+    } while (0)
+    PROF(0);
+    draw_tiles(layer, a);
+    PROF(1);
+    draw_fields(layer, a);
+    PROF(2);
+    draw_links(layer, a);
+    PROF(3);
+    draw_portals(layer, a);
+    PROF(4);
+    if (!s_strip_mode) draw_labels(layer, a);
+    PROF(5);
+#undef PROF
 }
 
 /* 把目前的檢視畫進拖曳快取。不能在重繪途中呼叫（在觸控事件裡呼叫）。 */
@@ -1439,7 +1577,7 @@ void ui_set_attribution(const char *text)
 typedef struct {
     int frames;
     int full_ms, cache_ms, drag_ms;
-    int layer_ms[6];   /* 只畫背景、只畫圖磚、field、link、portal、名稱 */
+    int layer_ms[6];   /* 補畫 10 條窄條時各層的時間：底色、圖磚、field、link、portal、名稱 */
     int cache_layer_ms[6];
     SemaphoreHandle_t done;
 } bench_t;
@@ -1458,23 +1596,23 @@ static void bench_cb(void *arg)
     const float ox = s_off_x, oy = s_off_y;
     int total = 0;
 
-    static const unsigned layers[6] = {0, LAYER_TILES, LAYER_FIELDS, LAYER_LINKS, LAYER_PORTALS, LAYER_LABELS};
-    for (int k = 0; k < 6; k++) {
-        s_layers = layers[k];
-        total = 0;
-        for (int i = 0; i < 3; i++) {
-            lv_obj_invalidate(s_map_obj);
-            total += refresh_ms();
-        }
-        b->layer_ms[k] = total / 3;
-    }
+    /* 分層計時：整張畫進快取一次，再補畫 10 條 4 像素的窄條（每層畫完馬上執行，才量得到真正的時間） */
     s_dragging = true;
-    for (int k = 0; k < 6; k++) {
-        s_layers = layers[k];
-        const int64_t c0 = esp_timer_get_time();
-        cache_render();
-        b->cache_layer_ms[k] = (int)((esp_timer_get_time() - c0) / 1000);
+    s_off_x += 4;   /* 檢視變了，field 圖層要重算 */
+    memset(s_prof_us, 0, sizeof(s_prof_us));
+    s_prof = true;
+    cache_render();
+    s_prof = false;
+    for (int k = 0; k < 6; k++) b->cache_layer_ms[k] = (int)(s_prof_us[k] / 1000);
+    memset(s_prof_us, 0, sizeof(s_prof_us));
+    s_prof = true;
+    for (int i = 0; i < 10; i++) {
+        s_off_x -= 4;
+        cache_scroll();
     }
+    s_prof = false;
+    for (int k = 0; k < 6; k++) b->layer_ms[k] = (int)(s_prof_us[k] / 1000);
+    s_off_x = ox;
     s_dragging = false;
     s_cache_valid = false;
     s_layers = LAYER_ALL;

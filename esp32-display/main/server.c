@@ -236,11 +236,11 @@ static esp_err_t bench_handler(httpd_req_t *req)
     if (!ui_bench(10, &full_ms, &cache_ms, &drag_ms, l, c)) {
         return send_error(req, "503 Service Unavailable", "no map yet");
     }
-    char buf[420];
+    char buf[640];
     snprintf(buf, sizeof(buf),
              "{\"frames\":10,\"fullMs\":%d,\"cacheRenderMs\":%d,\"dragMs\":%d,"
-             "\"onlyMs\":{\"bg\":%d,\"tiles\":%d,\"fields\":%d,\"links\":%d,\"portals\":%d,\"labels\":%d},"
-             "\"cacheOnlyMs\":{\"bg\":%d,\"tiles\":%d,\"fields\":%d,\"links\":%d,\"portals\":%d,\"labels\":%d}}",
+             "\"stripLayersMs\":{\"bg\":%d,\"tiles\":%d,\"fields\":%d,\"links\":%d,\"portals\":%d,\"labels\":%d},"
+             "\"cacheLayersMs\":{\"bg\":%d,\"tiles\":%d,\"fields\":%d,\"links\":%d,\"portals\":%d,\"labels\":%d}}",
              full_ms, cache_ms, drag_ms, l[0], l[1], l[2], l[3], l[4], l[5], c[0], c[1], c[2], c[3], c[4], c[5]);
     add_cors(req);
     httpd_resp_set_type(req, "application/json");

@@ -92,6 +92,8 @@ IITC（瀏覽器／IITC Mobile）
   - 地圖不能用 cJSON 解析：每個數字一個節點，200 KB 的地圖要 1.3 MB 以上，收到新地圖時舊地圖和圖磚快取還在，
     實測配置失敗後回「invalid JSON」，IITC 移到 Link／Field 多的地方時板子就不更新。
   - plugin 要相容沒有 `IITC.hooks` 的 IITC 正式版（退回 `window.addHook`），不然只能手動送。
+  - z17 以上 Esri 沒有圖磚，要把 z16 的圖磚放大：LVGL 的縮放很慢（一幀 3 秒），所以整數倍放大也自己貼（`blit_tile_scaled`）。
+  - 左右拖曳時補畫的是 4×440 的直條，三角形一列一列畫要算 440 列；所以直條改成 x、y 對調一欄一欄畫（`field_layer_build` 的 `tr`），一條從 170 ms 降到 15 ms。
   - 用 `GET /api/perf` 看真實拖曳時的數字，比 `GET /api/bench` 的模擬可靠（模擬每幀只拖 4 像素）。
 
 ## 7. 建置環境備註

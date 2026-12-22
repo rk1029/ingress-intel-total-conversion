@@ -145,7 +145,7 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 
 `GET /api/screenshot` 回傳目前畫面的 800×480 BMP，大約 750 KB（除錯用）。
 
-`GET /api/bench` 模擬拖曳，回傳每幀完整重畫、畫拖曳快取、用快取拖曳的毫秒數，以及各圖層單獨的時間（除錯用，量測時畫面會停幾秒）。
+`GET /api/bench` 模擬拖曳，回傳每幀完整重畫、畫拖曳快取、用快取拖曳的毫秒數，以及各圖層花的時間：`cacheLayersMs` 是整張畫進快取一次，`stripLayersMs` 是補畫 10 條 4 像素寬的直條（除錯用，量測時畫面會停幾秒）。
 
 `GET /api/perf?n=120` 回傳最近 n 秒（最多 120）每秒一筆的效能紀錄，可以先在板子上操作，事後再讀：
 
