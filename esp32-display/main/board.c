@@ -1,8 +1,8 @@
 /*
- * Waveshare ESP32-S3-Touch-LCD-7 板級初始化（取自 rk1029/diguaqiu-esp32-all firmware/main/board.c）。
- * 腳位、RGB 時序、CH422G 用法已對照官方範例：
+ * Waveshare ESP32-S3-Touch-LCD-7 板級初始化，來自 Waveshare 官方範例：
  *   https://github.com/waveshareteam/ESP32-S3-Touch-LCD-7
  *   （ESP-IDF/09_lvgl_v9_demo、Arduino/10_lvgl_v9_demo、ESP-IDF/06_TWAItransmit）
+ * 腳位、RGB 時序、CH422G 用法都依照這些範例。
  * 板子規格：https://docs.waveshare.net/ESP32-S3-Touch-LCD-7/
  */
 #include "board.h"
