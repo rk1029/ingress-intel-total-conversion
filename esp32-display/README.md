@@ -41,9 +41,10 @@ Waveshare 官方的 [waveshareteam/ESP32-S3-Touch-LCD-7](https://github.com/wave
 
 - 開機時先連 NVS 裡存的網路；NVS 沒有時用 menuconfig 填的預設值（可以留空）。
 - 沒有任何網路、或存的網路連續 4 次連不上時，自動打開 **Wi-Fi 畫面**：列出附近的網路（中文 SSID 用 TrueType 字型顯示，
-  同名的只留訊號最強的；隱藏網路不列），點一個、用螢幕鍵盤輸入密碼後連線。**連上才把帳密存進 NVS**，連不上就換回原本存著的網路。
+  同名的只留訊號最強的），點一個、用螢幕鍵盤輸入密碼後連線。**連上才把帳密存進 NVS**，連不上就換回原本存著的網路。
 - 自動打開的畫面不會暫停背景重試（每 15 秒試一次存著的網路），連回去就自己關掉，例如路由器重開時；
   使用者一按掃描或選網路，就暫停重試（連線中沒辦法掃描），直到關掉畫面。
+- 隱藏網路（不廣播名稱，掃描不到）：按清單最後的 **Other network (hidden)...**，手動輸入名稱和密碼（開放網路密碼留空）。
 - 清單最上面顯示存著的網路和 **Forget** 按鈕（存著的網路不在附近時也忘得掉），確認後從 NVS 清掉並斷線。
   NVS 會留一個空的 SSID，所以重開機後也不會退回 menuconfig 的預設網路。
 - 密碼存在 NVS，沒有加密（沒開 NVS encryption）。
@@ -205,4 +206,4 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 - 板子只顯示 IITC 送來的資料，不能自己向 Intel 要資料；在板子上平移到 IITC 範圍外，只有底圖，沒有 Portal、Link、Field。
 - Google 底圖沒辦法在板子上顯示（只能透過 Google Maps 的 JavaScript API 使用），改用 CartoDB Dark Matter。
 - 跨換日線（經度 ±180°）的 Link／Field 不處理。
-- Wi-Fi 只支援 WPA／WPA2／WPA3 個人版和開放網路，不支援企業版（802.1X）和隱藏網路。
+- Wi-Fi 只支援 WPA／WPA2／WPA3 個人版和開放網路，不支援企業版（802.1X）。螢幕鍵盤只能輸入英數和符號，中文名稱的隱藏網路沒辦法手動輸入。

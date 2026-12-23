@@ -31,7 +31,8 @@ static lv_obj_t *s_root;          /* 整個畫面（在最上層），關掉時�
 static lv_obj_t *s_status;        /* 標題下的狀態文字 */
 static lv_obj_t *s_body;          /* 下方內容：清單、密碼輸入或連線中 */
 static lv_obj_t *s_list;
-static lv_obj_t *s_textarea;
+static lv_obj_t *s_textarea;     /* 密碼 */
+static lv_obj_t *s_ssid_ta;      /* 隱藏網路：手動輸入的網路名稱（其他時候是 NULL） */
 static lv_obj_t *s_keyboard;
 static lv_timer_t *s_timer;
 static view_t s_view;
@@ -205,7 +206,33 @@ static void add_saved_row(void)
     make_text_button(row, LV_SYMBOL_TRASH "  Forget", forget_cb, NULL);
 }
 
-/* 清空清單：最上面是存著的網路，下面接一行灰字（msg 為 NULL 就不加） */
+static void other_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    user_took_over();
+    show_password(NULL);
+}
+
+/* 清單最後一列：隱藏網路（不廣播名稱，掃描不到），手動輸入名稱 */
+static void add_other_row(void)
+{
+    lv_obj_t *item = lv_button_create(s_list);
+    lv_obj_set_size(item, lv_pct(100), 56);
+    lv_obj_set_style_bg_color(item, lv_color_hex(COLOR_BG), 0);
+    lv_obj_set_style_border_color(item, lv_color_hex(COLOR_ITEM), 0);
+    lv_obj_set_style_border_width(item, 2, 0);
+    lv_obj_set_style_radius(item, 6, 0);
+    lv_obj_set_style_shadow_width(item, 0, 0);
+    lv_obj_set_style_pad_hor(item, 16, 0);
+    lv_obj_add_event_cb(item, other_clicked_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *l = lv_label_create(item);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(COLOR_TEXT), 0);
+    lv_label_set_text(l, LV_SYMBOL_PLUS "  Other network (hidden)...");
+    lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
+}
+
+/* 清空清單：最上面是存著的網路，下面接一行灰字和「其他網路」（msg 為 NULL 就都不加） */
 static void list_reset(const char *msg)
 {
     lv_obj_clean(s_list);
@@ -215,6 +242,7 @@ static void list_reset(const char *msg)
     lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(l, lv_color_hex(COLOR_DIM), 0);
     lv_label_set_text(l, msg);
+    add_other_row();
 }
 
 static void rescan(void)
@@ -239,7 +267,7 @@ static void close_cb(lv_event_t *e)
     if (s_timer) lv_timer_delete(s_timer);
     s_timer = NULL;
     lv_obj_delete(s_root);
-    s_root = s_status = s_body = s_list = s_textarea = NULL;
+    s_root = s_status = s_body = s_list = s_textarea = s_ssid_ta = s_keyboard = NULL;
     wifi_set_paused(false);
 }
 
@@ -295,12 +323,13 @@ static void fill_list(void)
         lv_label_set_text_fmt(meta, "%s" LV_SYMBOL_WIFI " %d%%", ap->secure ? "Password   " : "Open   ",
                               rssi_percent(ap->rssi));
     }
+    add_other_row();
 }
 
 static void show_list(void)
 {
     s_view = VIEW_LIST;
-    s_textarea = NULL;
+    s_textarea = s_ssid_ta = s_keyboard = NULL;
     lv_obj_clean(s_body);
     s_list = lv_obj_create(s_body);
     lv_obj_remove_style_all(s_list);
@@ -319,6 +348,9 @@ static void show_list(void)
 
 /* ---------- 密碼 ---------- */
 
+static void do_connect(void);
+
+/* 鍵盤的 ✓／↵（READY）和 ⌨（CANCEL） */
 static void password_done_cb(lv_event_t *e)
 {
     const lv_event_code_t code = lv_event_get_code(e);
@@ -326,9 +358,31 @@ static void password_done_cb(lv_event_t *e)
         show_list();
         return;
     }
+    if (s_ssid_ta && lv_keyboard_get_textarea(s_keyboard) == s_ssid_ta) {
+        /* 在名稱欄按 ↵：跳到密碼欄 */
+        lv_obj_send_event(s_textarea, LV_EVENT_CLICKED, NULL);
+        return;
+    }
+    do_connect();
+}
+
+static void do_connect(void)
+{
     const char *pass = lv_textarea_get_text(s_textarea);
     const size_t n = strlen(pass);
-    if (n < 8 || n > 63) {
+    if (s_ssid_ta) {
+        /* 隱藏網路：名稱 1–32 位元組；密碼可以空著（開放網路） */
+        const size_t sn = strlen(lv_textarea_get_text(s_ssid_ta));
+        if (sn == 0 || sn > 32) {
+            set_status(COLOR_ERROR, "Enter the network name (up to 32 characters)");
+            return;
+        }
+        if (n != 0 && (n < 8 || n > 63)) {
+            set_status(COLOR_ERROR, "The password must be 8 to 63 characters, or empty for an open network");
+            return;
+        }
+        strlcpy(s_target, lv_textarea_get_text(s_ssid_ta), sizeof(s_target));
+    } else if (n < 8 || n > 63) {
         set_status(COLOR_ERROR, "The password must be 8 to 63 characters");
         return;
     }
@@ -340,7 +394,7 @@ static void password_done_cb(lv_event_t *e)
 static void connect_cb(lv_event_t *e)
 {
     (void)e;
-    lv_obj_send_event(s_keyboard, LV_EVENT_READY, NULL);
+    do_connect();
 }
 
 static void cancel_cb(lv_event_t *e)
@@ -349,17 +403,30 @@ static void cancel_cb(lv_event_t *e)
     show_list();
 }
 
+/* 點哪個輸入框，鍵盤就打到哪裡 */
+static void ta_focus_cb(lv_event_t *e)
+{
+    lv_obj_t *ta = lv_event_get_target(e);
+    if (s_keyboard) lv_keyboard_set_textarea(s_keyboard, ta);
+    lv_obj_t *other = ta == s_textarea ? s_ssid_ta : s_textarea;
+    if (other) lv_obj_remove_state(other, LV_STATE_FOCUSED);
+    lv_obj_add_state(ta, LV_STATE_FOCUSED);
+}
+
 static void show_pass_cb(lv_event_t *e)
 {
     lv_obj_t *cb = lv_event_get_target(e);
     lv_textarea_set_password_mode(s_textarea, !lv_obj_has_state(cb, LV_STATE_CHECKED));
 }
 
+/* ssid 為 NULL：隱藏網路，名稱和密碼都要手動輸入 */
 static void show_password(const char *ssid)
 {
     s_view = VIEW_PASSWORD;
     s_list = NULL;
-    strlcpy(s_target, ssid, sizeof(s_target));
+    s_ssid_ta = NULL;
+    s_target[0] = '\0';
+    if (ssid) strlcpy(s_target, ssid, sizeof(s_target));
     lv_obj_clean(s_body);
 
     lv_obj_t *col = lv_obj_create(s_body);
@@ -368,21 +435,35 @@ static void show_password(const char *ssid)
     lv_obj_set_style_pad_all(col, 12, 0);
     lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *title = lv_label_create(col);
-    lv_obj_set_style_text_font(title, font_text(), 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(COLOR_TEXT), 0);
-    lv_label_set_text_fmt(title, "Password for %s", ssid);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 0);
+    int32_t y = 0;
+    if (ssid) {
+        lv_obj_t *title = lv_label_create(col);
+        lv_obj_set_style_text_font(title, font_text(), 0);
+        lv_obj_set_style_text_color(title, lv_color_hex(COLOR_TEXT), 0);
+        lv_label_set_text_fmt(title, "Password for %s", ssid);
+        lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 0);
+        y = 34;
+    } else {
+        s_ssid_ta = lv_textarea_create(col);
+        lv_textarea_set_one_line(s_ssid_ta, true);
+        lv_textarea_set_max_length(s_ssid_ta, 32);
+        lv_textarea_set_placeholder_text(s_ssid_ta, "Network name (SSID)");
+        lv_obj_set_style_text_font(s_ssid_ta, &lv_font_montserrat_20, 0);
+        lv_obj_set_width(s_ssid_ta, 360);
+        lv_obj_align(s_ssid_ta, LV_ALIGN_TOP_LEFT, 0, 0);
+        lv_obj_add_event_cb(s_ssid_ta, ta_focus_cb, LV_EVENT_CLICKED, NULL);
+        y = 62;
+    }
 
     s_textarea = lv_textarea_create(col);
     lv_textarea_set_one_line(s_textarea, true);
     lv_textarea_set_password_mode(s_textarea, true);
     lv_textarea_set_max_length(s_textarea, 63);
-    lv_textarea_set_placeholder_text(s_textarea, "Password");
+    lv_textarea_set_placeholder_text(s_textarea, ssid ? "Password" : "Password (empty if open)");
     lv_obj_set_style_text_font(s_textarea, &lv_font_montserrat_20, 0);
     lv_obj_set_width(s_textarea, 360);
-    lv_obj_align(s_textarea, LV_ALIGN_TOP_LEFT, 0, 34);
-    lv_obj_add_state(s_textarea, LV_STATE_FOCUSED);
+    lv_obj_align(s_textarea, LV_ALIGN_TOP_LEFT, 0, y);
+    lv_obj_add_event_cb(s_textarea, ta_focus_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *show = lv_checkbox_create(col);
     lv_checkbox_set_text(show, "Show");
@@ -392,7 +473,7 @@ static void show_password(const char *ssid)
     lv_obj_add_event_cb(show, show_pass_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
     lv_obj_t *connect = make_text_button(col, "Connect", connect_cb, NULL);
-    lv_obj_align(connect, LV_ALIGN_TOP_RIGHT, 0, 30);
+    lv_obj_align(connect, LV_ALIGN_TOP_RIGHT, 0, ssid ? 30 : 0);
     lv_obj_t *cancel = make_text_button(col, "Cancel", cancel_cb, NULL);
     lv_obj_align_to(cancel, connect, LV_ALIGN_OUT_LEFT_MID, -10, 0);
 
@@ -401,12 +482,14 @@ static void show_password(const char *ssid)
     lv_obj_set_size(kb, lv_pct(100), 250);
     lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_set_style_text_font(kb, &lv_font_montserrat_20, 0);
-    lv_keyboard_set_textarea(kb, s_textarea);
     /* 鍵盤右下的 ✓ 是連線、⌨ 是取消 */
     lv_obj_add_event_cb(kb, password_done_cb, LV_EVENT_READY, NULL);
     lv_obj_add_event_cb(kb, password_done_cb, LV_EVENT_CANCEL, NULL);
+    /* 一開始打在名稱（隱藏網路）或密碼 */
+    lv_obj_send_event(s_ssid_ta ? s_ssid_ta : s_textarea, LV_EVENT_CLICKED, NULL);
 
-    set_status(COLOR_TEXT, "Type the password, then tap Connect");
+    set_status(COLOR_TEXT, ssid ? "Type the password, then tap Connect"
+                                : "Hidden network: type its name and password, then tap Connect");
 }
 
 /* ---------- 連線 ---------- */
@@ -415,7 +498,7 @@ static void start_connect(const char *ssid, const char *pass)
 {
     s_view = VIEW_CONNECTING;
     s_list = NULL;
-    s_textarea = NULL;
+    s_textarea = s_ssid_ta = s_keyboard = NULL;
     s_connected_at = 0;
     strlcpy(s_target, ssid, sizeof(s_target));
     lv_obj_clean(s_body);
