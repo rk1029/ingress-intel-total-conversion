@@ -58,6 +58,14 @@ static uint32_t s_sel_seq;
 static char s_sel_guid[MODEL_GUID_LEN];
 static int32_t s_sel_lat_e6, s_sel_lng_e6;   /* 點的 Portal 的座標，IITC 畫面外時 plugin 移過去用 */
 
+/*
+ * 板子上剛點的 Portal（只在 LVGL 任務裡用）。IITC 因此平移過去、送來新地圖時，
+ * 不重設檢視：保留板子的縮放，並把這個 Portal 放回原本在螢幕上的位置，畫面看起來不動。
+ */
+#define TAP_FOLLOW_US (20 * 1000 * 1000)
+static char s_tap_guid[MODEL_GUID_LEN];
+static int64_t s_tap_us;
+
 static void selection_event(const char *guid, int32_t lat_e6, int32_t lng_e6)
 {
     taskENTER_CRITICAL(&s_sel_lock);
@@ -1378,6 +1386,8 @@ static void select_at(lv_point_t pt)
     if (best && best->guid[0]) {
         strlcpy(s_selected, best->guid, sizeof(s_selected));
         selection_event(best->guid, best->lat_e6, best->lng_e6);
+        strlcpy(s_tap_guid, best->guid, sizeof(s_tap_guid));
+        s_tap_us = esp_timer_get_time();
         panel_show();
     } else {
         if (s_selected[0]) selection_event("", 0, 0);   /* 原本就沒選的話，點空白處不用通知 IITC */
@@ -1711,6 +1721,39 @@ void ui_free_tile_memory(void)
     lvgl_port_unlock();
 }
 
+static const model_portal_t *portal_in(const model_map_t *m, const char *guid)
+{
+    if (!m || !guid[0]) return NULL;
+    for (size_t i = 0; i < m->portal_count; i++) {
+        if (strcmp(m->portals[i].guid, guid) == 0) return &m->portals[i];
+    }
+    return NULL;
+}
+
+/*
+ * 新地圖是不是 IITC 因為板子上的點選才移過來的：位置變了、在點選後 20 秒內、IITC 選的是板子剛點的那個 Portal，
+ * 而且新地圖正好以它為中心（plugin 用 panTo 移到它；使用者自己拖 IITC 不會剛好停在那裡）。
+ * 是的話保留縮放，把那個 Portal 放回原本在螢幕上的位置。只看位置變了之後的第一張地圖。
+ */
+static bool view_follow_tap(const model_map_t *old, const model_map_t *m)
+{
+    if (!s_tap_guid[0] || esp_timer_get_time() - s_tap_us > TAP_FOLLOW_US) return false;
+    if (strcmp(m->selected, s_tap_guid) != 0) return false;
+    const model_portal_t *before = portal_in(old, s_tap_guid);
+    const model_portal_t *after = portal_in(m, s_tap_guid);
+    s_tap_guid[0] = '\0';
+    if (!before || !after) return false;
+    if (fabsf(after->p.x) > 2.0f || fabsf(after->p.y) > 2.0f) return false;   /* 投影座標以 IITC 中心為原點 */
+
+    /* 縮放等級變了（panTo 不會，但保險起見）時換算，畫面上的大小不變 */
+    const float scale = fmaxf(SCALE_MIN, fminf(SCALE_MAX, s_scale * exp2f((float)(old->zoom - m->zoom))));
+    const geo_pt_t at = to_screen(before->p);
+    s_scale = scale;
+    s_off_x = at.x - scale * after->p.x;
+    s_off_y = at.y - scale * after->p.y;
+    return true;
+}
+
 void ui_set_map(model_map_t *m)
 {
     tiles_set_source(&m->tiles, &m->tiles_fallback);
@@ -1725,7 +1768,7 @@ void ui_set_map(model_map_t *m)
         s_map_time_us = esp_timer_get_time();
         cache_invalidate();      /* 拖曳中收到新資料時，下一次移動前重畫快取 */
         s_map_gen++;             /* field 圖層要重算 */
-        if (!same_view) view_fit();
+        if (!same_view && !view_follow_tap(old, m)) view_fit();
         if (m->selected[0] && !same_view) {
             strlcpy(s_selected, m->selected, sizeof(s_selected));
             }

@@ -180,7 +180,8 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 `boot` 是開機時的亂數，板子重開後 `seq` 從 0 算起。plugin 每秒輪詢一次（分頁在背景時不問），
 只對第一次回應之後的新事件呼叫 `window.renderPortalDetails(guid)`，所以打開 IITC 或板子重開都不會改掉 IITC 目前的選取。
 點的 Portal 不在 IITC 目前的畫面裡時（在板子上拖遠了），plugin（0.4.0 以後）先用 `latE6`／`lngE6` 把 IITC 平移過去、縮放不變；
-IITC 重新整理後送來的新地圖以這個 Portal 為中心，板子的檢視也跟著回到 IITC 的範圍。
+IITC 重新整理後送來的新地圖以這個 Portal 為中心。板子認得這張地圖（點選後 20 秒內、IITC 選的是剛點的 Portal、
+而且它正好在新地圖中心），就不重設檢視：保留板子的縮放，Portal 留在原本在螢幕上的位置，畫面看起來不動。
 這是 GET、沒有自訂 header，不需要 CORS 預檢；瀏覽器會沿用同一條 HTTPS 連線。
 
 `POST /api/selection`：`{"v": 1, "guid": "..."}`，IITC 選取了別的 Portal 或關掉 Portal 資訊（`guid` 空字串）時，
