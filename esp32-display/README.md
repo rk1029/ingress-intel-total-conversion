@@ -133,7 +133,8 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
   沒去過的約 3.2 秒（一條連線時 5.4 秒）。CartoDB 每次回應都關閉連線，每張都要重新做 TLS 握手，大約 0.6 秒。
 - 下載失敗的圖磚 10 秒後重試；畫面靜止時也會每 3 秒檢查一次還缺哪些圖磚，不會一直留著黑塊。
 - 縮放超過底圖的最大等級時（Esri 只到 z16），用最大等級的圖磚放大顯示，會比較模糊。
-- 右下角顯示底圖出處，這是 CARTO、OpenStreetMap、Esri 的使用條件。
+- 右下角顯示底圖出處，這是 CARTO、OpenStreetMap、Esri 的使用條件。資訊面板打開時，出處移到面板左邊，不會被蓋住
+  （`panel_set_visible`；寬度限制在面板和左下縮放按鈕之間，太長時換行）。
 
 ## 傳輸協定（v1）
 

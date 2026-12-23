@@ -154,6 +154,22 @@ static lv_obj_t *s_panel;
 static lv_obj_t *s_panel_title;
 static lv_obj_t *s_panel_body;
 
+/*
+ * 打開或關掉資訊面板。面板蓋住地圖右邊 PANEL_W 像素，底圖出處（右下角）跟著移到面板左邊，
+ * 寬度也限制在面板和左下縮放按鈕之間，太長時截斷。
+ */
+#define ATTR_LEFT_MARGIN 80   /* 左下 +／−／⌂ 按鈕的寬度 */
+
+static void panel_set_visible(bool visible)
+{
+    if (visible) lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+    if (!s_attr_label) return;
+    const int32_t right = visible ? PANEL_W : 0;
+    lv_obj_set_style_max_width(s_attr_label, MAP_W - right - ATTR_LEFT_MARGIN, 0);
+    lv_obj_align(s_attr_label, LV_ALIGN_BOTTOM_RIGHT, -right, 0);
+}
+
 /* ---------- 檢視 ---------- */
 
 static void view_fit(void)
@@ -1305,7 +1321,7 @@ static void panel_show(void)
     const bool have_detail = s_detail && strcmp(s_detail->guid, s_selected) == 0;
     const model_portal_t *p = find_portal(s_selected);
     if (!have_detail && !p) {
-        lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+        panel_set_visible(false);
         return;
     }
 
@@ -1378,7 +1394,7 @@ static void panel_show(void)
 
     lv_label_set_text(s_panel_body, body);
     lv_obj_set_style_border_color(s_panel, lv_color_hex(level ? LEVEL_COLORS[level] : TEAM_COLORS[team]), 0);
-    lv_obj_remove_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+    panel_set_visible(true);
     lv_obj_scroll_to_y(s_panel, 0, LV_ANIM_OFF);
 }
 
@@ -1387,7 +1403,7 @@ static void panel_close_cb(lv_event_t *e)
     (void)e;
     s_selected[0] = '\0';
     selection_event("", 0, 0);
-    lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+    panel_set_visible(false);
     cache_invalidate();
     lv_obj_invalidate(s_map_obj);
 }
@@ -1425,7 +1441,7 @@ static void select_at(lv_point_t pt)
     } else {
         if (s_selected[0]) selection_event("", 0, 0);   /* 原本就沒選的話，點空白處不用通知 IITC */
         s_selected[0] = '\0';
-        lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+        panel_set_visible(false);
     }
     cache_invalidate();
     lv_obj_invalidate(s_map_obj);
@@ -1716,7 +1732,7 @@ void ui_create(void)
     lv_obj_set_style_pad_all(s_panel, 12, 0);
     lv_obj_set_flex_flow(s_panel, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_panel, 8, 0);
-    lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+    panel_set_visible(false);
 
     lv_obj_t *close = lv_button_create(s_panel);
     lv_obj_add_flag(close, LV_OBJ_FLAG_FLOATING);
@@ -1941,7 +1957,7 @@ void ui_select_from_iitc(const char *guid)
         if (s_selected[0]) {
             panel_show();   /* 板子上沒有這個 Portal 的資料時會自己關掉 */
         } else {
-            lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+            panel_set_visible(false);
         }
         cache_invalidate();
         lv_obj_invalidate(s_map_obj);

@@ -69,9 +69,7 @@ IITC（瀏覽器／IITC Mobile）
 3. **忘記網路後重開機**：應該停在 Wi-Fi 畫面、不退回 menuconfig 的預設網路，沒有實際測過。
 4. **IITC Mobile**：只在桌機瀏覽器（Tampermonkey）用過；IITC Mobile 的 SSL 錯誤對話框按 continue 後能不能送、
    選取同步的輪詢在手機上正不正常，都還沒試。
-5. **IITC 沒開時的面板提示**：IITC 沒在輪詢時，面板應該顯示「Open IITC with the ESP32 display plugin 0.3.0+…」；
-   測試時使用者的 IITC 一直開著，只截到「Loading mods and resonators from IITC...」那句。
-6. **縮小時的 Portal 大小和等級門檻**：只用 3000 個隨機 Portal 的測試資料截圖看過（z15／z14／z13），
+5. **縮小時的 Portal 大小和等級門檻**：只用 3000 個隨機 Portal 的測試資料截圖看過（z15／z14／z13），
    真實資料縮小後圓點會不會太小、z13 以下藏掉 L1–L4 合不合用，還沒請使用者看過。
 
 ## 5. 已知問題與風險
@@ -99,8 +97,7 @@ IITC（瀏覽器／IITC Mobile）
 3. **收地圖不再整份讀進記憶體**：現在原文要一整塊連續的 PSRAM（上限 1 MB），很大的地圖要先釋放圖磚快取才放得下，
    底圖會消失約 2 秒。改成從 socket 邊收邊解析，就不用這塊緩衝區；`model.c` 的解析器要改成可以分段補資料，陣列也要改成先配置再縮小。
 4. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
-5. **資訊面板會蓋住右下角的底圖出處**：面板打開時，出處可以移到左邊。
-6. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
+5. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
    最低只剩 11 KB。要把 Wi-Fi／lwIP 的緩衝區移到 PSRAM 才適合升級（程式已經改用 `strlcpy`，能直接用 5.5 編譯）。
 
 不建議再做的（已經實測過）：
@@ -148,6 +145,7 @@ IITC（瀏覽器／IITC Mobile）
   新地圖送到後板子保留自己的縮放和位置，不跳回 IITC 的範圍（`ui.c` 的 `view_follow_tap`，只改韌體）。
 - 縮小時 Portal 不再擠成一片：依縮放等級決定圓點大小（`portal_radius`），z13 以下只畫 L5 以上（`portal_visible`），
   高等級畫在上面。3000 個密集 Portal 重畫快取 z15 從約 196 ms 降到約 150 ms。
+- 資訊面板打開時，底圖出處移到面板左邊（`panel_set_visible`）；截圖確認過，也順便截到 IITC 沒在輪詢時的「Open IITC…」提示。
 
 ## 7. 建置環境備註
 
