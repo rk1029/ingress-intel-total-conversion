@@ -38,6 +38,12 @@ typedef struct {
 void tiles_set_source(const tiles_source_t *primary, const tiles_source_t *fallback);
 
 /** 目前來源的縮放範圍；沒有來源時回傳 false。 */
+/**
+ * 釋放快取裡所有圖磚的像素（下載中的除外），讓出 PSRAM 給很大的地圖；之後用到時再下載。
+ * 呼叫端要拿著 LVGL 鎖：UI 畫圖時會直接讀圖磚的像素。
+ */
+void tiles_free_pixels(void);
+
 bool tiles_zoom_range(int *min_zoom, int *max_zoom);
 
 /** 目前來源的出處（沒有來源時是空字串）。 */

@@ -33,7 +33,7 @@ IITC（瀏覽器／IITC Mobile）
 | `main/main.c` | 開機順序：NVS → board → 字型 → UI → Wi-Fi（拿 LVGL 鎖，避免寫 Flash 時讀字型）→ 背光 → server |
 | `main/wifi.c` | STA 連線，帳密存 NVS（沒有時用 Kconfig 的預設值）；掃描、連到指定網路（連上才存）、忘記網路（NVS 留空的 SSID，不再退回 Kconfig 預設值）、連不上時每 15 秒重試；mDNS `iitc-display.local` |
 | `main/ui_wifi.c/.h` | Wi-Fi 畫面（`lv_layer_top` 上的全螢幕物件，關掉就刪掉）：網路清單、螢幕鍵盤輸入密碼、隱藏網路手動輸入名稱、忘記網路、連線結果。沒有網路或連不上時由 `ui.c` 的狀態計時器自動打開，點狀態列左邊也能打開 |
-| `main/server.c` | HTTPS 443 + HTTP 80，CORS 和 `Access-Control-Allow-Private-Network`；body 讀進 PSRAM（上限 1 MB）；在 Core 0 執行 |
+| `main/server.c` | HTTPS 443 + HTTP 80，CORS 和 `Access-Control-Allow-Private-Network`；body 讀進 PSRAM（上限 1 MB），原文或解析配置失敗時先 `ui_free_tile_memory()` 釋放圖磚像素再重試一次；在 Core 0 執行 |
 | `main/model.c/.h` | 地圖用自己寫的串流解析器直接讀進 model（cJSON 的樹太大，見下面）；Portal 詳細資料用 cJSON（hook 到 PSRAM）。座標在解析時就投影成「相對 IITC 中心的像素」，用 float 存 |
 | `main/geo.c/.h` | Web Mercator；Cohen–Sutherland 裁線、Sutherland–Hodgman 裁三角形（避免 LVGL 整數座標溢位） |
 | `main/ui.c/.h` | 狀態列、地圖（`LV_EVENT_DRAW_MAIN` 自己畫）、縮放按鈕、Portal 資訊面板；拖曳快取、Field／Link 光柵化、效能測試 |

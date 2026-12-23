@@ -24,6 +24,8 @@ IITC 是在 `intel.ingress.com` 網頁裡執行的 userscript，需要 Google �
 - 底圖：plugin 一起送出 IITC 目前底圖的圖磚網址，板子自己透過 Wi-Fi 下載圖磚（見下面的「底圖」）。
 - 地圖資料（`main/model.c`）用自己寫的串流解析器，直接從原文讀進地圖結構：用 cJSON 先建整棵樹的話，
   Link／Field 多的地圖（約 200 KB）要 1 MB 以上的 PSRAM，會配置失敗。Portal 詳細資料很小，仍然用 cJSON。
+  收地圖時 PSRAM 要同時放舊地圖、整份原文和新地圖；很大的地圖（數百 KB）放不下時，板子會先釋放圖磚快取的像素再重試，
+  底圖之後重新下載（約 2 秒）。協定上限 3000 Portal／3000 Link／2000 Field（約 740 KB）實測連送多次都收得下。
 
 板級程式（`main/board.c`：RGB 時序、CH422G、GT911、防閃爍設定）取自
 Waveshare 官方的 [waveshareteam/ESP32-S3-Touch-LCD-7](https://github.com/waveshareteam/ESP32-S3-Touch-LCD-7)。

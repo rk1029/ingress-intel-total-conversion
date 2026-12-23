@@ -108,6 +108,25 @@ void tiles_set_source(const tiles_source_t *primary, const tiles_source_t *fallb
     xSemaphoreGive(s_lock);
 }
 
+void tiles_free_pixels(void)
+{
+    if (!s_lock) return;
+    unsigned freed = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    for (int i = 0; i < CACHE_TILES; i++) {
+        tile_t *t = &s_tiles[i];
+        /* 下載中的那張，下載任務正在寫它的像素，不能動 */
+        if (t->state == T_LOADING || !t->px) continue;
+        free(t->px);
+        t->px = NULL;
+        t->dsc.data = NULL;
+        t->state = T_EMPTY;
+        freed++;
+    }
+    xSemaphoreGive(s_lock);
+    ESP_LOGW(TAG, "freed %u tiles (%u KB) for a large map", freed, freed * TILE_BYTES / 1024);
+}
+
 bool tiles_zoom_range(int *min_zoom, int *max_zoom)
 {
     if (!s_lock) return false;

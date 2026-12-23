@@ -65,6 +65,15 @@ static char *read_body(httpd_req_t *req, size_t *out_len, const char **err)
     }
     char *buf = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) {
+        /* 很大的地圖：先讓出圖磚快取再試一次 */
+        ESP_LOGW(TAG, "no %u bytes for body (largest free %u)", (unsigned)len + 1,
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        ui_free_tile_memory();
+        buf = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!buf) {
+        ESP_LOGE(TAG, "still no %u bytes for body (largest free %u)", (unsigned)len + 1,
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
         *err = "out of memory";
         return NULL;
     }
@@ -100,6 +109,14 @@ static esp_err_t map_post_handler(httpd_req_t *req)
 
     const int64_t t0 = esp_timer_get_time();
     model_map_t *m = model_parse_map(body, len, &err);
+    if (!m && err && !strcmp(err, "out of memory")) {
+        /* 新舊兩份地圖加上原文放不下：讓出圖磚快取再解析一次 */
+        ESP_LOGW(TAG, "map parse out of memory (free %u, largest %u)",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        ui_free_tile_memory();
+        m = model_parse_map(body, len, &err);
+    }
     free(body);
     if (!m) return send_error(req, "400 Bad Request", err);
     ESP_LOGI(TAG, "map parsed in %d ms (%u bytes)", (int)((esp_timer_get_time() - t0) / 1000), (unsigned)len);

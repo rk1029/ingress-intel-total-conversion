@@ -17,6 +17,9 @@ void ui_create(void);
 /** 換上新的地圖（UI 接手 m，舊的會釋放）。可在任何任務呼叫，內部會拿 LVGL 鎖。 */
 void ui_set_map(model_map_t *m);
 
+/** 釋放圖磚快取的像素，讓出 PSRAM 給很大的地圖（收地圖時配置失敗才用） */
+void ui_free_tile_memory(void);
+
 /** 地圖要重畫（例如底圖圖磚下載好了）。呼叫端要拿著 LVGL 鎖。 */
 void ui_map_changed(void);
 

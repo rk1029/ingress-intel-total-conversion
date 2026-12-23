@@ -1632,6 +1632,13 @@ void ui_create(void)
 
 /* ---------- 從其他任務更新 ---------- */
 
+void ui_free_tile_memory(void)
+{
+    if (!lvgl_port_lock(0)) return;
+    tiles_free_pixels();
+    lvgl_port_unlock();
+}
+
 void ui_set_map(model_map_t *m)
 {
     tiles_set_source(&m->tiles, &m->tiles_fallback);
