@@ -89,17 +89,15 @@ IITC（瀏覽器／IITC Mobile）
 
 1. **實機確認 Wi-Fi 畫面還沒測到的部分**：用手指操作掃描、選網路、輸入密碼；連一個真的隱藏網路；
    「忘記這個網路」後重開機，確認不會退回 menuconfig 的預設網路。這幾項只用暫時的測試介面和截圖驗證過。
-2. **資訊面板的提示文字過時**：`ui.c` 的 `panel_show` 在還沒有詳細資料時寫「Select this portal in IITC to see mods and resonators」，
-   現在點了 IITC 就會自動選取，應該改成「Loading details from IITC...」之類的字，IITC 沒開或 plugin 沒裝時再提示。
-3. **IITC Mobile 實測**：送地圖、接受自簽憑證，以及每秒輪詢 `GET /api/selection` 在手機上的耗電和背景行為，都只在桌機 Tampermonkey 上試過。
-4. **板子點的 Portal 在 IITC 畫面外**：現在 IITC 只選取、不移動地圖。可以讓 IITC 平移過去，
+2. **IITC Mobile 實測**：送地圖、接受自簽憑證，以及每秒輪詢 `GET /api/selection` 在手機上的耗電和背景行為，都只在桌機 Tampermonkey 上試過。
+3. **板子點的 Portal 在 IITC 畫面外**：現在 IITC 只選取、不移動地圖。可以讓 IITC 平移過去，
    但平移會觸發重新整理、送新地圖，板子的畫面會跳回 IITC 的中心，要先想好使用體驗（例如只在 Portal 不在 IITC 畫面裡時才移）。
-5. **收地圖不再整份讀進記憶體**：現在原文要一整塊連續的 PSRAM（上限 1 MB），很大的地圖要先釋放圖磚快取才放得下，
+4. **收地圖不再整份讀進記憶體**：現在原文要一整塊連續的 PSRAM（上限 1 MB），很大的地圖要先釋放圖磚快取才放得下，
    底圖會消失約 2 秒。改成從 socket 邊收邊解析，就不用這塊緩衝區；`model.c` 的解析器要改成可以分段補資料，陣列也要改成先配置再縮小。
-6. **縮小時 Portal 太擠**：z15 以下 Portal 圓點互相重疊，可以在低縮放時畫小一點，或只畫等級高的。
-7. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
-8. **資訊面板會蓋住右下角的底圖出處**：面板打開時，出處可以移到左邊。
-9. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
+5. **縮小時 Portal 太擠**：z15 以下 Portal 圓點互相重疊，可以在低縮放時畫小一點，或只畫等級高的。
+6. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
+7. **資訊面板會蓋住右下角的底圖出處**：面板打開時，出處可以移到左邊。
+8. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
    最低只剩 11 KB。要把 Wi-Fi／lwIP 的緩衝區移到 PSRAM 才適合升級（程式已經改用 `strlcpy`，能直接用 5.5 編譯）。
 
 不建議再做的（已經實測過）：
@@ -141,6 +139,8 @@ IITC（瀏覽器／IITC Mobile）
 - plugin 跑 ESLint，修正唯一一處 Prettier 排版問題。
 - 板子上點 Portal，IITC 跟著選取（plugin 0.3.0，輪詢 `GET /api/selection`）；IITC 選取或關掉 Portal 資訊，
   板子也跟著（plugin 0.3.1，`portalSelected` hook → `POST /api/selection`）。
+- 資訊面板在詳細資料送到前，依 plugin 最近 6 秒內有沒有輪詢 `GET /api/selection`，
+  顯示「Loading mods and resonators from IITC...」或提示打開 IITC 和 plugin 0.3.0 以上。
 
 ## 7. 建置環境備註
 

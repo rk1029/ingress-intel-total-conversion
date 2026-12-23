@@ -47,6 +47,9 @@ void ui_get_selection_event(uint32_t *seq, char *guid, size_t guid_len);
  */
 void ui_select_from_iitc(const char *guid);
 
+/* plugin 剛輪詢過 GET /api/selection：代表 IITC 開著，點 Portal 後詳細資料會自己送來 */
+void ui_iitc_polled(void);
+
 #ifdef __cplusplus
 }
 #endif

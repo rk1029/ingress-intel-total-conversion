@@ -65,6 +65,21 @@ static void selection_event(const char *guid)
     taskEXIT_CRITICAL(&s_sel_lock);
 }
 
+/* 最近一次 plugin 輪詢的時間（毫秒，32 位元讀寫是原子的） */
+static volatile uint32_t s_iitc_poll_ms;
+#define IITC_POLL_FRESH_MS 5000   /* plugin 每秒問一次，連不上時每 5 秒 */
+
+void ui_iitc_polled(void)
+{
+    s_iitc_poll_ms = (uint32_t)(esp_timer_get_time() / 1000) | 1;
+}
+
+static bool iitc_connected(void)
+{
+    const uint32_t t = s_iitc_poll_ms;
+    return t && (uint32_t)(esp_timer_get_time() / 1000) - t < IITC_POLL_FRESH_MS + 1000;
+}
+
 void ui_get_selection_event(uint32_t *seq, char *guid, size_t guid_len)
 {
     taskENTER_CRITICAL(&s_sel_lock);
@@ -1307,7 +1322,12 @@ static void panel_show(void)
         }
         if (!any) APPEND("  -\n");
     } else {
-        APPEND("\nSelect this portal in IITC\nto see mods and resonators.\n");
+        /* 點了 Portal 之後 IITC 會自動選取並送回詳細資料；IITC 沒開或 plugin 太舊（0.3.0 以前不輪詢）時才提示 */
+        if (iitc_connected()) {
+            APPEND("\nLoading mods and resonators\nfrom IITC...\n");
+        } else {
+            APPEND("\nOpen IITC with the ESP32 display\nplugin 0.3.0+ to see mods\nand resonators.\n");
+        }
     }
 #undef APPEND
 

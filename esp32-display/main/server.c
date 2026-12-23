@@ -294,6 +294,7 @@ static esp_err_t selection_handler(httpd_req_t *req)
     uint32_t seq;
     char guid[MODEL_GUID_LEN];
     ui_get_selection_event(&seq, guid, sizeof(guid));
+    ui_iitc_polled();
 
     char buf[64 + MODEL_GUID_LEN];
     snprintf(buf, sizeof(buf), "{\"boot\":%" PRIu32 ",\"seq\":%" PRIu32 ",\"guid\":\"%s\"}", boot, seq, guid);
