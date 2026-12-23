@@ -96,10 +96,9 @@ IITC（瀏覽器／IITC Mobile）
 2. **IITC Mobile 實測**：送地圖、接受自簽憑證，以及每秒輪詢 `GET /api/selection` 在手機上的耗電和背景行為，都只在桌機 Tampermonkey 上試過。
 3. **收地圖不再整份讀進記憶體**：現在原文要一整塊連續的 PSRAM（上限 1 MB），很大的地圖要先釋放圖磚快取才放得下，
    底圖會消失約 2 秒。改成從 socket 邊收邊解析，就不用這塊緩衝區；`model.c` 的解析器要改成可以分段補資料，陣列也要改成先配置再縮小。
-4. **縮小時 Portal 太擠**：z15 以下 Portal 圓點互相重疊，可以在低縮放時畫小一點，或只畫等級高的。
-5. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
-6. **資訊面板會蓋住右下角的底圖出處**：面板打開時，出處可以移到左邊。
-7. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
+4. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
+5. **資訊面板會蓋住右下角的底圖出處**：面板打開時，出處可以移到左邊。
+6. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
    最低只剩 11 KB。要把 Wi-Fi／lwIP 的緩衝區移到 PSRAM 才適合升級（程式已經改用 `strlcpy`，能直接用 5.5 編譯）。
 
 不建議再做的（已經實測過）：
@@ -145,6 +144,8 @@ IITC（瀏覽器／IITC Mobile）
   顯示「Loading mods and resonators from IITC...」或提示打開 IITC 和 plugin 0.3.0 以上。
 - 板子點的 Portal 在 IITC 畫面外時，IITC 平移過去（plugin 0.4.0；`GET /api/selection` 多回傳 `latE6`／`lngE6`）；
   新地圖送到後板子保留自己的縮放和位置，不跳回 IITC 的範圍（`ui.c` 的 `view_follow_tap`，只改韌體）。
+- 縮小時 Portal 不再擠成一片：依縮放等級決定圓點大小（`portal_radius`），z13 以下只畫 L5 以上（`portal_visible`），
+  高等級畫在上面。3000 個密集 Portal 重畫快取 z15 從約 196 ms 降到約 150 ms。
 
 ## 7. 建置環境備註
 

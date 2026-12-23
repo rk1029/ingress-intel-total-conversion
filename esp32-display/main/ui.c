@@ -592,12 +592,40 @@ static void draw_links(lv_layer_t *layer, const lv_area_t *a)
     }
 }
 
+/* 目前的縮放等級（IITC 的等級加上板子上的縮放），四捨五入成整數 */
+static int view_zoom_level(void)
+{
+    static float last_scale = -1.0f;
+    static int last_map_zoom = -1, level;
+    if (s_scale != last_scale || s_map->zoom != last_map_zoom) {
+        last_scale = s_scale;
+        last_map_zoom = s_map->zoom;
+        level = s_map->zoom + (int)lroundf(log2f(s_scale));
+    }
+    return level;
+}
+
+/*
+ * 縮小時 Portal 太擠：z15 圓點縮小，z14 以下再小，z13 以下只畫 L5 以上（跟 Intel 地圖一樣，縮小時先藏低等級）。
+ * 只從 link／field 端點得知的 Portal（IITC 的 placeholder，沒有等級）z15 以下不畫。選取中的 Portal 一律畫。
+ */
+#define PORTAL_MIN_LEVEL_FAR 5   /* z13 以下只畫這個等級以上 */
+
+static bool portal_visible(const model_portal_t *p)
+{
+    const int z = view_zoom_level();
+    if (z >= 16) return true;
+    if (s_selected[0] && strcmp(p->guid, s_selected) == 0) return true;
+    if (!p->level) return false;
+    return z >= 14 || p->level >= PORTAL_MIN_LEVEL_FAR;
+}
+
 static int portal_radius(const model_portal_t *p)
 {
-    /* 只從 link／field 端點得知的 portal（IITC 的 placeholder）沒有等級，畫小點 */
-    int r = p->level ? 3 + (p->level * 3) / 4 : 2;
-    if (s_scale < 0.35f && r > 3) r = 3;
-    return r;
+    const int z = view_zoom_level();
+    if (z >= 16) return p->level ? 3 + (p->level * 3) / 4 : 2;   /* L1 3 … L8 9 */
+    if (z == 15) return p->level ? 2 + p->level / 2 : 2;          /* L1 2 … L8 6 */
+    return p->level >= 7 ? 3 : 2;
 }
 
 /*
@@ -685,10 +713,14 @@ static void draw_portals(lv_layer_t *layer, const lv_area_t *a)
     dsc.border_width = 2;
 
     const model_portal_t *selected = NULL;
+    /* 分兩輪：先畫低等級，高等級畫在上面，擠的時候看得到重要的 Portal */
+    for (int pass = 0; pass < 2; pass++)
     for (size_t i = 0; i < s_map->portal_count; i++) {
         const model_portal_t *p = &s_map->portals[i];
+        if ((p->level >= PORTAL_MIN_LEVEL_FAR) != (pass == 1)) continue;
         const geo_pt_t s = to_screen(p->p);
         if (s.x < CLIP_X0 || s.x > CLIP_X1 || s.y < CLIP_Y0 || s.y > CLIP_Y1) continue;
+        if (!portal_visible(p)) continue;
         const int r = portal_radius(p);
         const lv_color_t c = lv_color_hex(TEAM_COLORS[p->team]);
         dsc.bg_color = c;
@@ -1373,6 +1405,7 @@ static void select_at(lv_point_t pt)
     const model_portal_t *best = NULL;
     float best_d2 = (float)(HIT_R * HIT_R);
     for (size_t i = 0; i < s_map->portal_count; i++) {
+        if (!portal_visible(&s_map->portals[i])) continue;   /* 縮小時沒畫出來的 Portal 點不到 */
         const geo_pt_t s = to_screen(s_map->portals[i].p);
         const float dx = s.x - x;
         const float dy = s.y - y;
