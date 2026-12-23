@@ -551,8 +551,83 @@ static int portal_radius(const model_portal_t *p)
     return r;
 }
 
+/*
+ * Portal 圓點自己畫：縮小（z15 以下）時畫面上有上千個 Portal，交給 LVGL 每個都是一個繪圖工作
+ * （圓角矩形＋外框，還要檢查和前面的工作有沒有重疊），3000 個要 1 秒以上，真實資料實測 3.8 秒。
+ * 每種半徑先算好一張透明度遮罩（同 LVGL 的樣子：整個圓 50% 透明的底色，外面一圈不透明的外框，
+ * 邊緣 4×4 超取樣反鋸齒），再直接混進 RGB565 緩衝區。
+ */
+#define DOT_R_MAX 16
+static uint8_t *s_dot_mask[DOT_R_MAX + 1];
+
+static const uint8_t *dot_mask(int r)
+{
+    if (r < 1 || r > DOT_R_MAX) return NULL;
+    if (s_dot_mask[r]) return s_dot_mask[r];
+    const int n = 2 * r + 1;
+    uint8_t *m = heap_caps_malloc((size_t)n * n, MALLOC_CAP_SPIRAM);
+    if (!m) return NULL;
+    const float R = r + 0.5f;                     /* 圓的範圍同 LVGL：中心像素往外 r 格，到像素邊緣 */
+    const float Ri = R - (r > 3 ? 2.0f : 1.0f);   /* 外框寬度同 draw_portals */
+    for (int j = 0; j < n; j++) {
+        for (int i = 0; i < n; i++) {
+            int in = 0, ring = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                for (int sx = 0; sx < 4; sx++) {
+                    const float dx = i - r + (sx + 0.5f) / 4.0f - 0.5f;
+                    const float dy = j - r + (sy + 0.5f) / 4.0f - 0.5f;
+                    const float d2 = dx * dx + dy * dy;
+                    if (d2 <= R * R) {
+                        in++;
+                        if (d2 > Ri * Ri) ring++;
+                    }
+                }
+            }
+            /* 底色 50% 再疊不透明外框，兩層同一個顏色：合起來的不透明度 */
+            const float a = 1.0f - (1.0f - 0.5f * in / 16.0f) * (1.0f - ring / 16.0f);
+            m[j * n + i] = (uint8_t)lroundf(a * 255.0f);
+        }
+    }
+    s_dot_mask[r] = m;
+    return m;
+}
+
+/* 自己畫圓點；不能畫（不是 RGB565 緩衝區、半徑太大）就回傳 false，交給 LVGL */
+static bool blit_dot(lv_layer_t *layer, int32_t cx, int32_t cy, int r, uint32_t color)
+{
+    lv_draw_buf_t *db = layer->draw_buf;
+    const uint8_t *m = dot_mask(r);
+    if (!db || db->header.cf != LV_COLOR_FORMAT_RGB565 || !m) return false;
+    const lv_area_t *c = &layer->_clip_area;
+    const int n = 2 * r + 1;
+    const int32_t x0 = LV_MAX(c->x1, cx - r), x1 = LV_MIN(c->x2, cx + r);
+    const int32_t y0 = LV_MAX(c->y1, cy - r), y1 = LV_MIN(c->y2, cy + r);
+    if (x0 > x1 || y0 > y1) return true;
+    const int cr = (color >> 19) & 0x1F, cg = (color >> 10) & 0x3F, cb = (color >> 3) & 0x1F;
+    const uint32_t stride = db->header.stride;
+    for (int32_t y = y0; y <= y1; y++) {
+        const uint8_t *src = m + (size_t)(y - (cy - r)) * n + (x0 - (cx - r));
+        uint16_t *dst = (uint16_t *)(db->data + (size_t)(y - layer->buf_area.y1) * stride) + (x0 - layer->buf_area.x1);
+        for (int32_t x = 0; x <= x1 - x0; x++) {
+            const int al = src[x];
+            if (!al) continue;
+            const uint16_t d = dst[x];
+            const int dr = d >> 11, dg = (d >> 5) & 0x3F, dbl = d & 0x1F;
+            const int rr = dr + (((cr - dr) * al + 128) >> 8);
+            const int gg = dg + (((cg - dg) * al + 128) >> 8);
+            const int bb = dbl + (((cb - dbl) * al + 128) >> 8);
+            dst[x] = (uint16_t)((rr << 11) | (gg << 5) | bb);
+        }
+    }
+    return true;
+}
+
 static void draw_portals(lv_layer_t *layer, const lv_area_t *a)
 {
+    /* 自己畫之前，先把排在前面的繪圖工作（底圖等）做完 */
+    const bool direct = layer->draw_buf && layer->draw_buf->header.cf == LV_COLOR_FORMAT_RGB565;
+    if (direct) layer_flush(layer);
+
     lv_draw_rect_dsc_t dsc;
     lv_draw_rect_dsc_init(&dsc);
     dsc.radius = LV_RADIUS_CIRCLE;
@@ -572,9 +647,10 @@ static void draw_portals(lv_layer_t *layer, const lv_area_t *a)
         dsc.border_width = r > 3 ? 2 : 1;
         const int32_t x = a->x1 + (int32_t)lroundf(s.x);
         const int32_t y = a->y1 + (int32_t)lroundf(s.y);
+        if (s_selected[0] && strcmp(p->guid, s_selected) == 0) selected = p;
+        if (direct && blit_dot(layer, x, y, r, TEAM_COLORS[p->team])) continue;
         const lv_area_t area = {x - r, y - r, x + r, y + r};
         lv_draw_rect(layer, &dsc, &area);
-        if (s_selected[0] && strcmp(p->guid, s_selected) == 0) selected = p;
     }
 
     if (selected) {
@@ -1681,7 +1757,7 @@ bool ui_bench(int frames, int *full_ms, int *cache_ms, int *drag_ms, int layer_m
     bench_t b = {.frames = frames, .done = xSemaphoreCreateBinary()};
     if (!b.done) return false;
     bool ok = false;
-    if (lvgl_port_lock(1000)) {
+    if (lvgl_port_lock(15000)) {   /* 資料多時一次重畫要好幾秒，等久一點 */
         ok = s_map && lv_async_call(bench_cb, &b) == LV_RESULT_OK;
         lvgl_port_unlock();
     }
