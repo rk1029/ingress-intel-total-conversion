@@ -51,7 +51,8 @@ IITC（瀏覽器／IITC Mobile）
 都在實機（Waveshare ESP32-S3-Touch-LCD-7，N16R8）上用 ESP-IDF **v5.3.6**（macOS）驗證過：
 
 - 建置、燒錄；螢幕、GT911 觸控、8 MB PSRAM、Wi-Fi、HTTPS（握手約 0.27 秒）。
-- plugin 0.4.0 從 IITC 自動送資料（IITC 正式版沒有 `IITC.hooks`，退回 `window.addHook`）；Chrome 接受自簽憑證後 `fetch` 正常。
+- plugin 0.4.1 從 IITC 自動送資料（IITC 正式版沒有 `IITC.hooks`，退回 `window.addHook`）；Chrome 接受自簽憑證後 `fetch` 正常。
+  0.4.1 多送的 `counts` 板子照常收（使用者更新後，真實地圖持續送到，最大連續區塊約 640 KB）。
 - 選取雙向同步：板子上點 Portal 或關掉面板，IITC 跟著選取或取消；IITC 選取或關掉 Portal 資訊，板子也跟著；
   板子點的 Portal 在 IITC 畫面外時 IITC 移過去（plugin 0.4.0），板子保留自己的縮放。都是使用者實測。
 - 底圖：Esri 深灰底圖（CARTO 額度用完時自動改用）、z17 以上放大 z16 的圖磚；兩條連線同時下載。
