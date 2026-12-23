@@ -71,6 +71,8 @@ IITC（瀏覽器／IITC Mobile）
    選取同步的輪詢在手機上正不正常，都還沒試。
 5. **IITC 沒開時的面板提示**：IITC 沒在輪詢時，面板應該顯示「Open IITC with the ESP32 display plugin 0.3.0+…」；
    測試時使用者的 IITC 一直開著，只截到「Loading mods and resonators from IITC...」那句。
+6. **縮小時的 Portal 大小和等級門檻**：只用 3000 個隨機 Portal 的測試資料截圖看過（z15／z14／z13），
+   真實資料縮小後圓點會不會太小、z13 以下藏掉 L1–L4 合不合用，還沒請使用者看過。
 
 ## 5. 已知問題與風險
 
