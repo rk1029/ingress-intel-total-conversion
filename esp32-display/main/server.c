@@ -403,7 +403,12 @@ static void tune(httpd_config_t *c)
 {
     c->uri_match_fn = httpd_uri_match_wildcard;
     c->max_uri_handlers = 12;   /* 預設 8 個，超過的會默默註冊失敗 */
-    c->stack_size = 10240;          /* cJSON 解析在這個任務裡做 */
+    c->stack_size = 10240;          /* 地圖解析和 TLS 握手在這個任務裡做 */
+    /*
+     * 任務的 stack 放 PSRAM：兩個 server 各 10 KB，放內部 RAM 會吃掉約 20 KB（內部 RAM 開機後只剩三十幾 KB）。
+     * 這些任務不寫 Flash（寫 Flash 時 cache 關掉，stack 在 PSRAM 的任務不能跑）；Wi-Fi 帳密由 LVGL 任務存 NVS。
+     */
+    c->task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     c->max_open_sockets = 3;
     c->lru_purge_enable = true;
     c->recv_wait_timeout = 15;
