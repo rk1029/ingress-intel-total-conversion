@@ -51,7 +51,8 @@ IITC（瀏覽器／IITC Mobile）
 都在實機（Waveshare ESP32-S3-Touch-LCD-7，N16R8）上用 ESP-IDF **v5.3.6**（macOS）驗證過：
 
 - 建置、燒錄；螢幕、GT911 觸控、8 MB PSRAM、Wi-Fi、HTTPS（握手約 0.27 秒）。
-- plugin 0.2.1 從 IITC 自動送資料（IITC 正式版沒有 `IITC.hooks`，退回 `window.addHook`）；Chrome 接受自簽憑證後 `fetch` 正常。
+- plugin 0.3.1 從 IITC 自動送資料（IITC 正式版沒有 `IITC.hooks`，退回 `window.addHook`）；Chrome 接受自簽憑證後 `fetch` 正常。
+- 選取雙向同步：板子上點 Portal 或關掉面板，IITC 跟著選取或取消；IITC 選取或關掉 Portal 資訊，板子也跟著（使用者實測）。
 - 底圖：Esri 深灰底圖（CARTO 額度用完時自動改用）、z17 以上放大 z16 的圖磚；兩條連線同時下載。
 - 中文 Portal 名稱（Noto Sans TC Medium 燒在 `font` 分割區），縮放 16 以上地圖上顯示名稱。
 - 效能：真實拖曳每幀約 50–75 ms；協定上限的地圖（3000／3000／2000，約 740 KB）收得下、畫得出來。
@@ -65,7 +66,8 @@ IITC（瀏覽器／IITC Mobile）
 1. **Wi-Fi 畫面的手指操作**：掃描、選網路、輸入密碼、忘記網路，都還沒有人在螢幕上實際點過。
 2. **連上真的隱藏網路**：手動輸入名稱的流程只確認過版面。
 3. **忘記網路後重開機**：應該停在 Wi-Fi 畫面、不退回 menuconfig 的預設網路，沒有實際測過。
-4. **IITC Mobile**：只在桌機瀏覽器（Tampermonkey）用過；IITC Mobile 的 SSL 錯誤對話框按 continue 後能不能送，還沒試。
+4. **IITC Mobile**：只在桌機瀏覽器（Tampermonkey）用過；IITC Mobile 的 SSL 錯誤對話框按 continue 後能不能送、
+   選取同步的輪詢在手機上正不正常，都還沒試。
 
 ## 5. 已知問題與風險
 
@@ -76,6 +78,7 @@ IITC（瀏覽器／IITC Mobile）
 - `httpd` 預設最多 8 個 URI handler，超過的會默默註冊失敗（已改成 12）。
 - 板子上點 Portal 靠 plugin 每秒輪詢 `GET /api/selection`，所以 IITC 最多晚約 1 秒才選取；IITC 的分頁在背景時不輪詢。
   板子點的 Portal 如果不在 IITC 目前的畫面裡（在板子上拖遠了），IITC 會選取並抓詳細資料，但不會移動地圖。
+- 2026-12-23 測試時看到一次原因不明的重開：`resetReason` 是 1（上電），不是當機（當機會是 4），可能是 USB 線或電源；之後沒再發生。
 - CartoDB 每次回應都回 `Connection: close`，每張圖磚都要重新做 TLS 握手，一張約 0.6 秒；Esri 會保留連線，一張約 0.15 秒。
   開 `CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS` 加速會和 `MBEDTLS_DYNAMIC_BUFFER` 衝突，關連線時弄壞 heap（實測），所以沒開。
 - IITC 內建的 CARTO 金鑰會用完每月額度（2026-12 實測回 429），這時板子自動改用 Esri 深灰底圖。
@@ -86,12 +89,17 @@ IITC（瀏覽器／IITC Mobile）
 
 1. **實機確認 Wi-Fi 畫面還沒測到的部分**：用手指操作掃描、選網路、輸入密碼；連一個真的隱藏網路；
    「忘記這個網路」後重開機，確認不會退回 menuconfig 的預設網路。這幾項只用暫時的測試介面和截圖驗證過。
-2. **收地圖不再整份讀進記憶體**：現在原文要一整塊連續的 PSRAM（上限 1 MB），很大的地圖要先釋放圖磚快取才放得下，
+2. **資訊面板的提示文字過時**：`ui.c` 的 `panel_show` 在還沒有詳細資料時寫「Select this portal in IITC to see mods and resonators」，
+   現在點了 IITC 就會自動選取，應該改成「Loading details from IITC...」之類的字，IITC 沒開或 plugin 沒裝時再提示。
+3. **IITC Mobile 實測**：送地圖、接受自簽憑證，以及每秒輪詢 `GET /api/selection` 在手機上的耗電和背景行為，都只在桌機 Tampermonkey 上試過。
+4. **板子點的 Portal 在 IITC 畫面外**：現在 IITC 只選取、不移動地圖。可以讓 IITC 平移過去，
+   但平移會觸發重新整理、送新地圖，板子的畫面會跳回 IITC 的中心，要先想好使用體驗（例如只在 Portal 不在 IITC 畫面裡時才移）。
+5. **收地圖不再整份讀進記憶體**：現在原文要一整塊連續的 PSRAM（上限 1 MB），很大的地圖要先釋放圖磚快取才放得下，
    底圖會消失約 2 秒。改成從 socket 邊收邊解析，就不用這塊緩衝區；`model.c` 的解析器要改成可以分段補資料，陣列也要改成先配置再縮小。
-3. **縮小時 Portal 太擠**：z15 以下 Portal 圓點互相重疊，可以在低縮放時畫小一點，或只畫等級高的。
-4. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
-5. **資訊面板會蓋住右下角的底圖出處**：面板打開時，出處可以移到左邊。
-6. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
+6. **縮小時 Portal 太擠**：z15 以下 Portal 圓點互相重疊，可以在低縮放時畫小一點，或只畫等級高的。
+7. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
+8. **資訊面板會蓋住右下角的底圖出處**：面板打開時，出處可以移到左邊。
+9. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
    最低只剩 11 KB。要把 Wi-Fi／lwIP 的緩衝區移到 PSRAM 才適合升級（程式已經改用 `strlcpy`，能直接用 5.5 編譯）。
 
 不建議再做的（已經實測過）：
@@ -136,10 +144,20 @@ IITC（瀏覽器／IITC Mobile）
 
 ## 7. 建置環境備註
 
-- 這台機器（D: 槽、Windows）完整建置 **大約 90 分鐘**，其中大部分是 LVGL 和 mbedTLS。之後只改 `main/` 的話很快。
-- `idf_component.yml` 限制 `idf >=5.3,<6.0`。IDF 6 拿掉了內建的 `json` 元件，要改用 `espressif/cjson`。
+- 目前在 macOS 上建置，ESP-IDF **v5.3.6** 裝在 `~/esp/esp-idf-v5.3`：
+  `source ~/esp/esp-idf-v5.3/export.sh && idf.py -p /dev/cu.wchusbserial5C372496931 build flash`（序列埠名稱依機器不同）。
+  只改 `main/` 時，編譯加燒錄大約 1–2 分鐘；完整重建大部分時間花在 LVGL 和 mbedTLS。
+  早期在 Windows（D: 槽）上完整建置要約 90 分鐘。
+- `idf_component.yml` 限制 `idf >=5.3,<6.0`。IDF 6 拿掉了內建的 `json` 元件（Portal 詳細資料和 `POST /api/selection` 還在用 cJSON），要改用 `espressif/cjson`。
 - `sdkconfig`、`build/`、`managed_components/`、`main/certs/` 都沒有提交。`sdkconfig` 裡會有 Wi-Fi 密碼。
+- plugin：`python3 build_plugin.py --out-dir build/local/plugins local plugins/esp32-display.js`（在專案根目錄執行），
+  再用 `python3 -m http.server 8000 --bind 127.0.0.1` 從 `build/local/plugins` 提供給 Tampermonkey 安裝。
+  ESLint：`npm install` 後執行 `npx eslint plugins/esp32-display.js`。
 
 ## 8. 版本
 
-依 `CLAUDE.md` 的規則，新 plugin 從 `0.1.0` 開始，有 changelog。core 和 mobile 沒有修改，所以不需要升版。
+- plugin 照 `CLAUDE.md` 的規則升版並寫 changelog：修正升 patch，新功能升 minor。目前是 **0.3.1**
+  （0.1.0 初版 → 0.2.0 底圖 → 0.2.1 沒有 `IITC.hooks` 的 IITC → 0.3.0 板子點選 → IITC → 0.3.1 IITC 選取／關閉 → 板子）。
+- 使用者已經裝過的版本，Tampermonkey 只在版本號變大時才會更新，所以每次要讓使用者重裝都要升版。
+- 韌體沒有版本號；協定版本是 `v: 1`（`MODEL_PROTOCOL_VERSION`），格式不相容時才要改。
+- core 和 mobile 沒有修改，所以不需要升版。
