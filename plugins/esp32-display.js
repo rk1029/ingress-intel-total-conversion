@@ -1,13 +1,17 @@
 // @author         rk1029
 // @name           ESP32 display
 // @category       Misc
-// @version        0.4.0
+// @version        0.4.1
 // @description    Send the portals, links and fields of the current view to an ESP32-S3-Touch-LCD-7 on the local network (see esp32-display/README.md).
 
 /* exported setup, changelog --eslint */
 /* global IITC, L -- eslint */
 
 var changelog = [
+  {
+    version: '0.4.1',
+    changes: ['Tell the device how many portals, links and fields follow, so it reserves memory once'],
+  },
   {
     version: '0.4.0',
     changes: ['A portal tapped on the device outside the IITC view moves the IITC map to it'],
@@ -234,6 +238,8 @@ self.buildMapPayload = function () {
       e: Math.round(view.getEast() * 1e6),
       w: Math.round(view.getWest() * 1e6),
     },
+    // Lets the device size its arrays once instead of growing them while parsing
+    counts: { portals: portals.length, links: links.length, fields: fields.length },
     selected: window.selectedPortal || '',
     tiles: self.tileSource(),
     portals: portals,

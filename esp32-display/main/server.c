@@ -195,12 +195,13 @@ static esp_err_t status_handler(httpd_req_t *req)
     tiles_stats(&tiles_cached, &tiles_loaded, &tiles_failed);
     tiles_timing(&dl_avg, &dl_max, &dec_avg, &connects);
     snprintf(buf, sizeof(buf),
-             "{\"v\":%d,\"maps\":%u,\"portals\":%u,\"lastAgoMs\":%lld,\"freePsram\":%u,\"freeInternal\":%u,"
+             "{\"v\":%d,\"maps\":%u,\"portals\":%u,\"lastAgoMs\":%lld,\"freePsram\":%u,\"largestPsram\":%u,\"freeInternal\":%u,"
              "\"tiles\":{\"cached\":%u,\"loaded\":%u,\"failed\":%u,\"downloadAvgMs\":%u,\"downloadMaxMs\":%u,"
              "\"decodeAvgMs\":%u,\"connects\":%u},"
              "\"uptimeS\":%lld,\"resetReason\":%d}",
              MODEL_PROTOCOL_VERSION, s_map_count, s_portal_count, s_last_ms < 0 ? -1LL : (long long)(now - s_last_ms),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), tiles_cached, tiles_loaded, tiles_failed, dl_avg,
              dl_max, dec_avg, connects,
              (long long)(now / 1000), (int)esp_reset_reason());

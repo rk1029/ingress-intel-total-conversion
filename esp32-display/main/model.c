@@ -399,6 +399,7 @@ typedef struct {
     bool has_view;
     double cx, cy;              /* IITC 中心的世界像素座標（view 讀完才知道） */
     size_t cap_p, cap_l, cap_f; /* 三個陣列目前配置的筆數 */
+    size_t hint_p, hint_l, hint_f; /* plugin 0.4.1 起先送 "counts"：第一次就配剛好的大小，不用一路加倍 */
     model_oom_fn on_oom;
     bool oom_tried;             /* on_oom 只叫一次 */
     const char *err;            /* 失敗原因，NULL 表示格式錯（invalid JSON） */
@@ -423,10 +424,14 @@ static void *map_realloc(map_ctx_t *c, void *old, size_t size)
  * 陣列還不知道有幾筆（邊收邊解析），滿了就加倍。*cap 和 *arr 只在成功時更新。
  * 用完後 shrink_array 把多配的還回去。
  */
-static bool grow_array(map_ctx_t *c, void **arr, size_t *cap, size_t count, size_t elem, size_t max)
+/*
+ * 陣列不夠時加大。有 counts 時第一次就配那麼多；沒有（舊版 plugin）就從 64 筆開始加倍。
+ * 加倍時每次換一塊新的、舊的放掉，留下一串大小不一的空洞，PSRAM 會越來越碎。
+ */
+static bool grow_array(map_ctx_t *c, void **arr, size_t *cap, size_t count, size_t elem, size_t max, size_t hint)
 {
     if (count < *cap) return true;
-    size_t ncap = *cap ? *cap * 2 : 64;
+    size_t ncap = *cap ? *cap * 2 : (hint ? hint : 64);
     if (ncap > max) ncap = max;
     void *p = map_realloc(c, *arr, ncap * elem);
     if (!p) return false;
@@ -459,6 +464,38 @@ static bool view_member(jp_t *j, const char *key, void *ctx)
     return ok;
 }
 
+/*
+ * Portal 名稱的字串區：一塊 16 KB 放滿了才配下一塊，跟著地圖一起釋放。
+ * 以前每個名稱一個小配置，3000 個散在 PSRAM 各處；舊地圖釋放後，新地圖的名稱把空間切得很碎。
+ */
+#define TITLE_CHUNK (16 * 1024)
+
+typedef struct title_chunk {
+    struct title_chunk *next;
+    size_t used;
+    char data[];
+} title_chunk_t;
+
+static char s_empty_title[1];
+
+static char *store_title(map_ctx_t *c, const char *s)
+{
+    const size_t n = strlen(s) + 1;
+    if (n == 1) return s_empty_title;
+    title_chunk_t *ch = c->m->title_chunks;
+    if (!ch || ch->used + n > TITLE_CHUNK) {
+        title_chunk_t *nc = map_realloc(c, NULL, sizeof(*nc) + TITLE_CHUNK);
+        if (!nc) return NULL;
+        nc->next = ch;
+        nc->used = 0;
+        c->m->title_chunks = ch = nc;
+    }
+    char *dst = ch->data + ch->used;
+    memcpy(dst, s, n);
+    ch->used += n;
+    return dst;
+}
+
 static bool parse_portals(jp_t *j, map_ctx_t *c)
 {
     model_map_t *m = c->m;
@@ -474,7 +511,8 @@ static bool parse_portals(jp_t *j, map_ctx_t *c)
         const bool row = jp_row(j, nums, strs, sizes, &ok);
         if (!ok) return false;
         if (!row || m->portal_count >= MODEL_MAX_PORTALS) continue;   /* 超過上限的照樣讀完、丟掉 */
-        if (!grow_array(c, (void **)&m->portals, &c->cap_p, m->portal_count, sizeof(model_portal_t), MODEL_MAX_PORTALS)) {
+        if (!grow_array(c, (void **)&m->portals, &c->cap_p, m->portal_count, sizeof(model_portal_t), MODEL_MAX_PORTALS,
+                        c->hint_p)) {
             return false;
         }
         model_portal_t *p = &m->portals[m->portal_count];
@@ -485,11 +523,8 @@ static bool parse_portals(jp_t *j, map_ctx_t *c)
         p->level = clamp_u8((int32_t)nums[3], 8);
         p->health = clamp_u8((int32_t)nums[4], 100);
         p->res_count = clamp_u8((int32_t)nums[5], 8);
-        /* portal_count 邊解析邊加：中途 oom 時 model_free_map 只釋放已經配置的 title */
-        const size_t n = strlen(title) + 1;
-        p->title = map_realloc(c, NULL, n);
+        p->title = store_title(c, title);   /* title 最長 255 bytes，一定放得進一塊 */
         if (!p->title) return false;
-        memcpy(p->title, title, n);
         copy_str(p->guid, sizeof(p->guid), guid);
         m->team_portals[p->team]++;
         m->portal_count++;
@@ -508,7 +543,7 @@ static bool parse_links(jp_t *j, map_ctx_t *c)
         const bool row = jp_row(j, nums, NULL, NULL, &ok);
         if (!ok) return false;
         if (!row || m->link_count >= MODEL_MAX_LINKS) continue;
-        if (!grow_array(c, (void **)&m->links, &c->cap_l, m->link_count, sizeof(model_link_t), MODEL_MAX_LINKS)) {
+        if (!grow_array(c, (void **)&m->links, &c->cap_l, m->link_count, sizeof(model_link_t), MODEL_MAX_LINKS, c->hint_l)) {
             return false;
         }
         model_link_t *l = &m->links[m->link_count++];
@@ -530,7 +565,7 @@ static bool parse_fields(jp_t *j, map_ctx_t *c)
         const bool row = jp_row(j, nums, NULL, NULL, &ok);
         if (!ok) return false;
         if (!row || m->field_count >= MODEL_MAX_FIELDS) continue;
-        if (!grow_array(c, (void **)&m->fields, &c->cap_f, m->field_count, sizeof(model_field_t), MODEL_MAX_FIELDS)) {
+        if (!grow_array(c, (void **)&m->fields, &c->cap_f, m->field_count, sizeof(model_field_t), MODEL_MAX_FIELDS, c->hint_f)) {
             return false;
         }
         model_field_t *f = &m->fields[m->field_count++];
@@ -540,6 +575,18 @@ static bool parse_fields(jp_t *j, map_ctx_t *c)
         f->team = team_of((int32_t)nums[6]);
     } while (jp_eat(j, ','));
     return jp_eat(j, ']');
+}
+
+static bool counts_member(jp_t *j, const char *key, void *ctx)
+{
+    map_ctx_t *c = ctx;
+    bool ok = true;
+    const int32_t n = jp_int(j, &ok);
+    const size_t v = n > 0 ? (size_t)n : 0;
+    if (!strcmp(key, "portals")) c->hint_p = v;
+    else if (!strcmp(key, "links")) c->hint_l = v;
+    else if (!strcmp(key, "fields")) c->hint_f = v;
+    return ok;
 }
 
 static bool map_member(jp_t *j, const char *key, void *ctx)
@@ -562,6 +609,10 @@ static bool map_member(jp_t *j, const char *key, void *ctx)
         m->center_y = c->cy;
         c->has_view = true;
         return true;
+    }
+    if (!strcmp(key, "counts")) {
+        /* 只是配置的提示：數字不對也照樣解析（不夠再加倍，多的最後還回去） */
+        return jp_peek(j) == '{' ? jp_object(j, counts_member, c) : jp_skip(j);
     }
     if (!strcmp(key, "selected")) {
         return jp_peek(j) == '"' ? jp_str(j, m->selected, sizeof(m->selected)) : jp_skip(j);
@@ -663,11 +714,12 @@ model_map_t *model_parse_map(const char *json, size_t len, const char **err)
 void model_free_map(model_map_t *m)
 {
     if (!m) return;
-    if (m->portals) {
-        /* 中途 oom 只會發生在配置 title 時，那一筆還沒算進 portal_count，也沒有東西要釋放 */
-        for (size_t i = 0; i < m->portal_count; i++) free(m->portals[i].title);
-        free(m->portals);
+    for (title_chunk_t *ch = m->title_chunks; ch;) {
+        title_chunk_t *next = ch->next;
+        free(ch);
+        ch = next;
     }
+    free(m->portals);
     free(m->links);
     free(m->fields);
     free(m);

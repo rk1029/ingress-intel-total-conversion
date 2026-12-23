@@ -497,6 +497,21 @@ static bool timed_download(worker_t *w, const char *url, int *status)
 }
 
 
+/* 配置一張圖磚的像素。開機時 16 張一次配好、連在一起；只有收超大地圖釋放過之後才會在這裡補配 */
+static bool alloc_px(tile_t *t)
+{
+    if (t->px) return true;
+    t->px = heap_caps_malloc(TILE_BYTES, MALLOC_CAP_SPIRAM);
+    if (!t->px) return false;
+    t->dsc = (lv_image_dsc_t){
+        .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
+                   .w = TILES_PX, .h = TILES_PX, .stride = TILES_PX * 2},
+        .data_size = TILE_BYTES,
+        .data = (const uint8_t *)t->px,
+    };
+    return true;
+}
+
 /* 畫面要用的圖磚：有原檔就直接解碼，沒有就下載 */
 static void handle_tile(worker_t *w, const tile_req_t *req, char *url, size_t url_size)
 {
@@ -513,20 +528,8 @@ static void handle_tile(worker_t *w, const tile_req_t *req, char *url, size_t ur
     xSemaphoreGive(s_lock);
     if (!wanted) return;
 
-    if (!t->px) {
-        t->px = heap_caps_malloc(TILE_BYTES, MALLOC_CAP_SPIRAM);
-        if (t->px) {
-            t->dsc = (lv_image_dsc_t){
-                .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
-                           .w = TILES_PX, .h = TILES_PX, .stride = TILES_PX * 2},
-                .data_size = TILE_BYTES,
-                .data = (const uint8_t *)t->px,
-            };
-        }
-    }
-
     int status = 0;
-    bool ok = t->px && build_url(tmpl, req->z, req->x, req->y, url, url_size) && timed_download(w, url, &status);
+    bool ok = alloc_px(t) && build_url(tmpl, req->z, req->x, req->y, url, url_size) && timed_download(w, url, &status);
     const int64_t t1 = esp_timer_get_time();
     ok = ok && decode(w, w->dl, w->dl_len, t->px);
     const uint32_t dec = (uint32_t)(esp_timer_get_time() - t1);
@@ -567,6 +570,13 @@ void tiles_init(void)
         return;
     }
     s_lock = lock;
+    /*
+     * 圖磚像素（16 × 128 KB）開機時就配好：PSRAM 還沒被切碎，這 2 MB 會連在一起。
+     * 以前第一次用到才配，散在第一份地圖的陣列和名稱之間，之後收地圖能用的最大連續區塊就變小。
+     */
+    unsigned pre = 0;
+    for (int i = 0; i < CACHE_TILES; i++) pre += alloc_px(&s_tiles[i]);
+    if (pre < CACHE_TILES) ESP_LOGW(TAG, "only %u of %d tile buffers at boot", pre, CACHE_TILES);
     /* 內部 RAM 很少（LCD bounce buffer 用掉大半），堆疊放 PSRAM；這些任務不寫 Flash */
     int started = 0;
     for (int i = 0; i < WORKERS; i++) {

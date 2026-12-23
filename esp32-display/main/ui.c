@@ -361,6 +361,21 @@ static bool s_strip_mode;         /* 拖曳中補畫窄條：不畫名稱（接�
 static bool s_prof;               /* 效能測試的分層計時 */
 static unsigned s_prof_us[6];     /* 底色、圖磚、field、link、portal、名稱 */
 
+/* 某陣營的 field 圖層。第一次用到才配置，之後一直留著（RES、ENL 在 ui_create 就先配好） */
+static bool field_buf_alloc(int t)
+{
+    if (s_field_buf[t]) return true;
+    s_field_buf[t] = heap_caps_malloc(MAP_W * MAP_H, MALLOC_CAP_SPIRAM);
+    if (!s_field_buf[t]) return false;
+    s_field_img[t] = (lv_image_dsc_t){
+        .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_A8, .w = MAP_W, .h = MAP_H,
+                   .stride = MAP_W},
+        .data_size = MAP_W * MAP_H,
+        .data = s_field_buf[t],
+    };
+    return true;
+}
+
 static bool field_layer_build(const lv_area_t *r)
 {
     const bool full = r->x1 <= 0 && r->y1 <= 0 && r->x2 >= MAP_W - 1 && r->y2 >= MAP_H - 1;
@@ -387,16 +402,7 @@ static bool field_layer_build(const lv_area_t *r)
     for (int t = 0; t < TEAM_COUNT; t++) {
         s_field_used[t] = false;
         if (!need[t]) continue;
-        if (!s_field_buf[t]) {
-            s_field_buf[t] = heap_caps_malloc(MAP_W * MAP_H, MALLOC_CAP_SPIRAM);
-            if (!s_field_buf[t]) return false;
-            s_field_img[t] = (lv_image_dsc_t){
-                .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_A8, .w = MAP_W, .h = MAP_H,
-                           .stride = MAP_W},
-                .data_size = MAP_W * MAP_H,
-                .data = s_field_buf[t],
-            };
-        }
+        if (!field_buf_alloc(t)) return false;
         if (tr && !s_tr_buf[t]) {
             s_tr_buf[t] = heap_caps_malloc(TR_MAX, MALLOC_CAP_SPIRAM);
             if (!s_tr_buf[t]) return false;
@@ -1056,22 +1062,28 @@ static void draw_map_content(lv_layer_t *layer, const lv_area_t *a)
 #undef PROF
 }
 
+/* 拖曳快取（800×440 RGB565，約 700 KB）。ui_create 就先配好，配不到時第一次用才再試 */
+static bool cache_alloc(void)
+{
+    if (s_cache_buf) return true;
+    s_cache_buf = lv_draw_buf_create(MAP_W, MAP_H, LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
+    if (!s_cache_buf) return false;
+    s_cache_canvas = lv_canvas_create(lv_screen_active());
+    lv_obj_add_flag(s_cache_canvas, LV_OBJ_FLAG_HIDDEN);
+    lv_canvas_set_draw_buf(s_cache_canvas, s_cache_buf);
+    s_cache_img = (lv_image_dsc_t){
+        .header = s_cache_buf->header,
+        .data_size = s_cache_buf->data_size,
+        .data = s_cache_buf->data,
+    };
+    return true;
+}
+
 /* 把目前的檢視畫進拖曳快取。不能在重繪途中呼叫（在觸控事件裡呼叫）。 */
 static bool cache_render(void)
 {
     if (!s_map) return false;
-    if (!s_cache_buf) {
-        s_cache_buf = lv_draw_buf_create(MAP_W, MAP_H, LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
-        if (!s_cache_buf) return false;   /* 記憶體不夠：照舊每幀完整重畫 */
-        s_cache_canvas = lv_canvas_create(lv_screen_active());
-        lv_obj_add_flag(s_cache_canvas, LV_OBJ_FLAG_HIDDEN);
-        lv_canvas_set_draw_buf(s_cache_canvas, s_cache_buf);
-        s_cache_img = (lv_image_dsc_t){
-            .header = s_cache_buf->header,
-            .data_size = s_cache_buf->data_size,
-            .data = s_cache_buf->data,
-        };
-    }
+    if (!cache_alloc()) return false;   /* 記憶體不夠：照舊每幀完整重畫 */
     s_missing_n = 0;   /* 整張重畫：還缺的會在這次重新記下 */
     lv_layer_t layer;
     lv_canvas_init_layer(s_cache_canvas, &layer);
@@ -1645,6 +1657,14 @@ void ui_create(void)
     /* 畫面由狀態列和地圖整個蓋滿，不畫背景（地圖的底色由 map_draw_cb 畫，拖曳時省下全畫面填色） */
     lv_obj_set_style_bg_opa(scr, LV_OPA_TRANSP, 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+
+    /*
+     * 一直會用到的大塊暫存區開機就配好（拖曳快取約 700 KB、RES／ENL 的 field 圖層各 352 KB）：
+     * 以前第一份地圖送來才配，夾在那份地圖的陣列中間，之後收大地圖能用的最大連續區塊就變小。
+     */
+    cache_alloc();
+    field_buf_alloc(TEAM_RES);
+    field_buf_alloc(TEAM_ENL);
 
     /* 狀態列 */
     lv_obj_t *bar = lv_obj_create(scr);

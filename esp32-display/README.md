@@ -27,9 +27,11 @@ IITC 是在 `intel.ingress.com` 網頁裡執行的 userscript，需要 Google �
 - 地圖資料（`main/model.c`）用自己寫的串流解析器，直接從原文讀進地圖結構：用 cJSON 先建整棵樹的話，
   Link／Field 多的地圖（約 200 KB）要 1 MB 以上的 PSRAM，會配置失敗。Portal 詳細資料很小，仍然用 cJSON。
   原文不先整份讀進記憶體：server 直接把 socket 的資料交給解析器，解析器只用一塊 4 KB 的窗口，邊收邊解析；
-  Portal、Link、Field 的陣列滿了就加倍，最後再縮回實際筆數。所以 `view` 要在 `portals`、`links`、`fields` 前面（plugin 就是這個順序）。
-  收地圖時 PSRAM 只要放舊地圖和新地圖。陣列要一整塊連續的空間（3000 個 Portal 約 228 KB），圖磚快取把 PSRAM 切得很碎時
-  仍可能放不下，這時板子先釋放圖磚快取的像素再試一次，底圖之後重新下載（約 2 秒）。
+  plugin 0.4.1 起先送 `counts`，Portal、Link、Field 的陣列一次配好剛好的大小；舊版 plugin 沒送時陣列從 64 筆開始加倍，
+  最後再縮回實際筆數。所以 `view` 要在 `portals`、`links`、`fields` 前面（plugin 就是這個順序）。
+  收地圖時 PSRAM 只要放舊地圖和新地圖。為了讓 PSRAM 少碎一點：圖磚像素（16 × 128 KB）、拖曳快取、RES／ENL 的 field 圖層
+  開機就配好；Portal 名稱集中放在 16 KB 的字串區，不是每個名稱一個小配置。
+  陣列要一整塊連續的空間（3000 個 Portal 約 228 KB），還是放不下時，板子先釋放圖磚快取的像素再試一次，底圖之後重新下載（約 2 秒）。
   協定上限 3000 Portal／3000 Link／2000 Field（約 740 KB）實測連送多次都收得下，解析約 1.8 秒（含接收）。
 
 板級程式（`main/board.c`：RGB 時序、CH422G、GT911、防閃爍設定）取自
@@ -147,12 +149,15 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 {
   "v": 1,
   "view": { "lat": 25033964, "lng": 121564468, "zoom": 16, "n": 0, "s": 0, "e": 0, "w": 0 },
+  "counts": { "portals": 400, "links": 500, "fields": 190 },
   "selected": "guid 或空字串",
   "portals": [[latE6, lngE6, team, level, health, resCount, "title", "guid"]],
   "links":   [[oLatE6, oLngE6, dLatE6, dLngE6, team]],
   "fields":  [[lat1E6, lng1E6, lat2E6, lng2E6, lat3E6, lng3E6, team]]
 }
 ```
+
+`counts` 是選填欄位（plugin 0.4.1 起），只用來一次配好陣列；數字不對也照樣解析。
 
 `tiles` 是選填欄位（plugin 0.2.0 起）：
 
@@ -211,7 +216,7 @@ plugin（0.3.1 以後）從 `portalSelected` hook 送過來，板子跟著選取
 | `freeInternal`、`minInternal`、`freePsram` | 剩餘內部 RAM、內部 RAM 歷史最低值、剩餘 PSRAM |
 | `top` | 最忙的 4 個任務：名稱、佔一顆核心的 %、核心 |
 
-`GET /api/status` 另外有 `uptimeS`（開機秒數）和 `resetReason`（ESP-IDF 的 `esp_reset_reason_t`，1 是上電或燒錄），用來看有沒有當機重開。
+`GET /api/status` 另外有 `largestPsram`（PSRAM 最大的連續區塊，看碎片用）、`uptimeS`（開機秒數）和 `resetReason`（ESP-IDF 的 `esp_reset_reason_t`，1 是上電或燒錄），用來看有沒有當機重開。
 
 ## 繪圖與效能
 

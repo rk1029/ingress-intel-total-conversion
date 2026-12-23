@@ -94,12 +94,8 @@ IITC（瀏覽器／IITC Mobile）
 1. **實機確認 Wi-Fi 畫面還沒測到的部分**：用手指操作掃描、選網路、輸入密碼；連一個真的隱藏網路；
    「忘記這個網路」後重開機，確認不會退回 menuconfig 的預設網路。這幾項只用暫時的測試介面和截圖驗證過。
 2. **IITC Mobile 實測**：送地圖、接受自簽憑證，以及每秒輪詢 `GET /api/selection` 在手機上的耗電和背景行為，都只在桌機 Tampermonkey 上試過。
-3. **減少 PSRAM 碎片**：收地圖已經不用整份原文的緩衝區，但圖磚的像素（每張 128 KB）一張張配置、釋放，
-   加上每個 Portal 名稱一個小配置，PSRAM 總共剩 1 MB 以上時，最大的連續區塊有時只有 150–180 KB；
-   3000 個 Portal 的陣列（約 228 KB）放不下，還是要先釋放圖磚快取。可以讓圖磚用開機時配置好的固定 16 格，
-   名稱改放進一塊共用的字串區。
-4. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
-5. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
+3. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
+4. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
    最低只剩 11 KB。要把 Wi-Fi／lwIP 的緩衝區移到 PSRAM 才適合升級（程式已經改用 `strlcpy`，能直接用 5.5 編譯）。
 
 不建議再做的（已經實測過）：
@@ -150,6 +146,12 @@ IITC（瀏覽器／IITC Mobile）
 - 縮小時 Portal 不再擠成一片：依縮放等級決定圓點大小（`portal_radius`），z13 以下只畫 L5 以上（`portal_visible`），
   高等級畫在上面。3000 個密集 Portal 重畫快取 z15 從約 196 ms 降到約 150 ms。
 - 資訊面板打開時，底圖出處移到面板左邊（`panel_set_visible`）；截圖確認過，也順便截到 IITC 沒在輪詢時的「Open IITC…」提示。
+- 減少 PSRAM 碎片：圖磚像素（16 × 128 KB）在 `tiles_init`、拖曳快取和 RES／ENL 的 field 圖層在 `ui_create` 就配好；
+  Portal 名稱改放 16 KB 的字串區（`store_title`）；plugin 0.4.1 先送 `counts`，陣列一次配好（`grow_array` 的 hint）。
+  `/api/status` 多了 `largestPsram`。實測連續送大地圖（207 KB 和 462／622／740 KB 輪流）：改之前 12 次後最大連續區塊
+  一路掉到 228 KB（剛好是 3000 個 Portal 陣列的大小，下一次就要釋放圖磚）；改之後 24 次都沒有釋放圖磚，
+  最低約 244–280 KB，送一份小地圖後會回到約 960 KB。舊地圖和新地圖同時存在時剩約 800 KB，碎片沒辦法完全消除，
+  所以「釋放圖磚再試一次」保留著。
 
 ## 7. 建置環境備註
 
@@ -165,9 +167,9 @@ IITC（瀏覽器／IITC Mobile）
 
 ## 8. 版本
 
-- plugin 照 `CLAUDE.md` 的規則升版並寫 changelog：修正升 patch，新功能升 minor。目前是 **0.4.0**
+- plugin 照 `CLAUDE.md` 的規則升版並寫 changelog：修正升 patch，新功能升 minor。目前是 **0.4.1**
   （0.1.0 初版 → 0.2.0 底圖 → 0.2.1 沒有 `IITC.hooks` 的 IITC → 0.3.0 板子點選 → IITC → 0.3.1 IITC 選取／關閉 → 板子
-  → 0.4.0 板子點的 Portal 在 IITC 畫面外時移過去）。
+  → 0.4.0 板子點的 Portal 在 IITC 畫面外時移過去 → 0.4.1 先送 `counts` 讓板子一次配好陣列）。
 - 使用者已經裝過的版本，Tampermonkey 只在版本號變大時才會更新，所以每次要讓使用者重裝都要升版。
 - 韌體沒有版本號；協定版本是 `v: 1`（`MODEL_PROTOCOL_VERSION`），格式不相容時才要改。
 - core 和 mobile 沒有修改，所以不需要升版。

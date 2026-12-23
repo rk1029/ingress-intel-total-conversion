@@ -70,6 +70,8 @@ typedef struct {
     model_field_t *fields;
     size_t field_count;
     size_t team_portals[TEAM_COUNT];
+    /* Portal 名稱集中放在幾塊 16 KB 的字串區（不是每個名稱一個小配置），減少 PSRAM 碎片 */
+    void *title_chunks;
 } model_map_t;
 
 typedef struct {
