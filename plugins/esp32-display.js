@@ -1,13 +1,21 @@
 // @author         rk1029
 // @name           ESP32 display
 // @category       Misc
-// @version        0.2.1
+// @version        0.3.1
 // @description    Send the portals, links and fields of the current view to an ESP32-S3-Touch-LCD-7 on the local network (see esp32-display/README.md).
 
 /* exported setup, changelog --eslint */
 /* global IITC, L -- eslint */
 
 var changelog = [
+  {
+    version: '0.3.1',
+    changes: ['Selecting or closing a portal in IITC does the same on the device'],
+  },
+  {
+    version: '0.3.0',
+    changes: ['Tapping a portal on the device selects it in IITC'],
+  },
   {
     version: '0.2.1',
     changes: ['Send after every map refresh also on IITC releases without IITC.hooks'],
@@ -54,7 +62,13 @@ self.settings = {
   enabled: true,
 };
 
+// how often to ask the device whether a portal was tapped there, and how long to wait after an error
+self.POLL_INTERVAL = 1000;
+self.POLL_RETRY = 5000;
+
 self.status = { text: 'not sent yet', ok: null };
+// the last selection event seen on the device; boot changes when the device restarts
+self._poll = { boot: null, seq: null };
 self._timer = null;
 self._busy = false;
 self._pending = false;
@@ -276,6 +290,26 @@ self.post = async function (path, payload) {
   }
 };
 
+/**
+ * Reads a JSON resource from the device. A GET without custom headers needs no CORS preflight.
+ *
+ * @param {string} path
+ * @returns {Promise<Object>}
+ */
+self.get = async function (path) {
+  const base = self.baseUrl();
+  if (!base) throw new Error('no device address set');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(base + path, { mode: 'cors', cache: 'no-store', signal: controller.signal });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 self.setStatus = function (ok, text) {
   self.status = { ok: ok, text: text, time: new Date() };
   const el = document.getElementById('esp32-display-status');
@@ -318,11 +352,49 @@ self.scheduleSend = function () {
   }, self.SEND_DELAY);
 };
 
+// IITC selected another portal or closed the portal details: the device follows (a portal tapped on the device
+// comes back here too, which the device ignores because it already shows that portal)
+self.onPortalSelected = function (data) {
+  if (!self.settings.enabled || !self.baseUrl()) return;
+  self.post('/api/selection', { v: self.PROTOCOL_VERSION, guid: data.selectedPortalGuid || '' }).catch((e) => {
+    self.setStatus(false, 'selection failed: ' + e.message);
+  });
+};
+
 self.onPortalDetailsUpdated = function (data) {
   if (!self.settings.enabled || !self.baseUrl()) return;
   self.post('/api/portal', self.buildPortalPayload(data.guid, data.portalDetails)).catch((e) => {
     self.setStatus(false, 'portal failed: ' + e.message);
   });
+};
+
+/**
+ * Follows a portal tapped (or deselected) on the device. Only events newer than the first answer count,
+ * so opening IITC or restarting the device does not change the selection.
+ *
+ * @param {{boot: number, seq: number, guid: string}} event
+ */
+self.applySelection = function (event) {
+  const known = self._poll.boot === event.boot;
+  const changed = known && self._poll.seq !== event.seq;
+  self._poll.boot = event.boot;
+  self._poll.seq = event.seq;
+  if (!changed) return;
+  const guid = event.guid || null;
+  if (window.selectedPortal !== guid) window.renderPortalDetails(guid);
+};
+
+self.pollSelection = async function () {
+  let delay = self.POLL_INTERVAL;
+  // a hidden tab asks nothing; the last tap is applied when it shows again
+  if (self.settings.enabled && self.baseUrl() && !document.hidden) {
+    try {
+      self.applySelection(await self.get('/api/selection'));
+    } catch {
+      delay = self.POLL_RETRY;
+    }
+  }
+  setTimeout(self.pollSelection, delay);
 };
 
 self.showDialog = function () {
@@ -365,6 +437,7 @@ self.showDialog = function () {
   urlInput.addEventListener('change', () => {
     self.settings.url = urlInput.value.trim();
     self.saveSettings();
+    self._poll.boot = null;
     self.scheduleSend();
   });
   enabledInput.addEventListener('change', () => {
@@ -389,6 +462,9 @@ var setup = function () {
     else window.addHook(event, callback);
   };
   on('mapDataRefreshEnd', self.scheduleSend);
+  on('portalSelected', self.onPortalSelected);
   on('portalDetailsUpdated', self.onPortalDetailsUpdated);
   on('baseLayerChanged', self.scheduleSend);
+
+  self.pollSelection();
 };

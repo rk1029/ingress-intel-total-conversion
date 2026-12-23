@@ -15,6 +15,8 @@ IITC 是在 `intel.ingress.com` 網頁裡執行的 userscript，需要 Google �
 │ intel.ingress.com + IITC                    │  POST /api/map    (JSON)    │ esp_https_server              │
 │   └ plugin「ESP32 display」                 │ ──────────────────────────▶ │   → 串流解析進 PSRAM           │
 │     (plugins/esp32-display.js)              │  POST /api/portal (JSON)    │   → LVGL 9 地圖、觸控、資訊面板 │
+│                                             │ ◀────────────────────────── │                               │
+│                                             │  GET /api/selection（每秒） │   板子上點的 Portal            │
 └─────────────────────────────────────────────┘                             └───────────────────────────────┘
 ```
 
@@ -35,7 +37,8 @@ Waveshare 官方的 [waveshareteam/ESP32-S3-Touch-LCD-7](https://github.com/wave
 - 拖曳：平移地圖
 - 左下 `+`／`−`：縮放（每次 2 倍，圖磚才能 1:1 顯示）；`⌂`：回到 IITC 的畫面範圍
 - 縮放到 16 以上（同 IITC 的 portal-names plugin）時，Portal 下方顯示名稱；名稱重疊時先留選取中的和等級高的
-- 點 Portal：右側顯示等級、陣營、血量、共振器數量；在 IITC 選過的 Portal 會多顯示 Mod 和共振器
+- 點 Portal：右側顯示等級、陣營、血量、共振器數量，IITC 也跟著選取這個 Portal（plugin 0.3.0 以後），
+  IITC 抓到詳細資料後送回板子，面板會多顯示 Mod 和共振器；在 IITC 選取或關掉 Portal 資訊，板子也跟著（plugin 0.3.1 以後）
 - 上方狀態列：IP、各陣營 Portal 數、Link／Field 數、IITC 縮放等級、資料多久前更新
 - 點狀態列左邊（Wi-Fi 和網址）：打開 Wi-Fi 設定畫面，見下面的「Wi-Fi 設定」
 
@@ -171,6 +174,16 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 
 `GET /api/status` 回傳收到的次數、距上次更新的毫秒數、剩餘記憶體和圖磚數（快取中、成功、失敗），
 以及圖磚的平均／最長下載時間、平均解碼時間和開過幾條連線（`downloadAvgMs`、`downloadMaxMs`、`decodeAvgMs`、`connects`）。
+
+`GET /api/selection` 回傳板子上最新一次點選 Portal 的事件：`{"boot": 3895884737, "seq": 2, "guid": "..."}`。
+每點一個 Portal（或關掉面板、點空白處取消選取，這時 `guid` 是空字串）`seq` 加一；IITC 送過來的選取不算事件，避免來回觸發。
+`boot` 是開機時的亂數，板子重開後 `seq` 從 0 算起。plugin 每秒輪詢一次（分頁在背景時不問），
+只對第一次回應之後的新事件呼叫 `window.renderPortalDetails(guid)`，所以打開 IITC 或板子重開都不會改掉 IITC 目前的選取。
+這是 GET、沒有自訂 header，不需要 CORS 預檢；瀏覽器會沿用同一條 HTTPS 連線。
+
+`POST /api/selection`：`{"v": 1, "guid": "..."}`，IITC 選取了別的 Portal 或關掉 Portal 資訊（`guid` 空字串）時，
+plugin（0.3.1 以後）從 `portalSelected` hook 送過來，板子跟著選取、打開或關掉面板。這不算板子的事件，不會再回傳給 IITC；
+板子已經選著同一個 Portal 時什麼都不做，所以從板子點選後 IITC 回傳的那一次不會重畫。
 
 `GET /api/screenshot` 回傳目前畫面的 800×480 BMP，大約 750 KB（除錯用）。
 

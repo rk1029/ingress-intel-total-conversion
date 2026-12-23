@@ -1,5 +1,6 @@
 #include "server.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,9 +8,11 @@
 #include "esp_http_server.h"
 #include "esp_https_server.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_lvgl_port.h"
+#include "cJSON.h"
 #include "board.h"
 #include "model.h"
 #include "perf.h"
@@ -280,6 +283,48 @@ static esp_err_t perf_handler(httpd_req_t *req)
     return perf_send_json(req, n);
 }
 
+/*
+ * 板子上最新一次點選 Portal 的事件，plugin 每秒輪詢一次，看到 seq 變了就在 IITC 選取同一個 Portal。
+ * boot 是開機時的亂數：板子重開後 seq 從 0 算起，plugin 看到 boot 變了只重新對齊、不動作。
+ */
+static esp_err_t selection_handler(httpd_req_t *req)
+{
+    static uint32_t boot;
+    if (!boot) boot = esp_random() | 1;
+    uint32_t seq;
+    char guid[MODEL_GUID_LEN];
+    ui_get_selection_event(&seq, guid, sizeof(guid));
+
+    char buf[64 + MODEL_GUID_LEN];
+    snprintf(buf, sizeof(buf), "{\"boot\":%" PRIu32 ",\"seq\":%" PRIu32 ",\"guid\":\"%s\"}", boot, seq, guid);
+    add_cors(req);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, buf);
+}
+
+/* IITC 選取或取消選取 Portal：{"v":1,"guid":"..."}，guid 空字串代表取消選取 */
+static esp_err_t selection_post_handler(httpd_req_t *req)
+{
+    const char *err = NULL;
+    size_t len = 0;
+    char *body = read_body(req, &len, &err);
+    if (!body) return send_error(req, "400 Bad Request", err);
+    cJSON *root = cJSON_ParseWithLength(body, len);
+    free(body);
+    const cJSON *guid = root ? cJSON_GetObjectItemCaseSensitive(root, "guid") : NULL;
+    if (!cJSON_IsString(guid) || strlen(guid->valuestring) >= MODEL_GUID_LEN) {
+        cJSON_Delete(root);
+        return send_error(req, "400 Bad Request", "guid missing");
+    }
+    ui_select_from_iitc(guid->valuestring);
+    cJSON_Delete(root);
+
+    add_cors(req);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
 static esp_err_t index_handler(httpd_req_t *req)
 {
     static const char page[] =
@@ -302,6 +347,8 @@ static void register_handlers(httpd_handle_t h)
         {.uri = "/api/map", .method = HTTP_POST, .handler = map_post_handler},
         {.uri = "/api/portal", .method = HTTP_POST, .handler = portal_post_handler},
         {.uri = "/api/status", .method = HTTP_GET, .handler = status_handler},
+        {.uri = "/api/selection", .method = HTTP_GET, .handler = selection_handler},
+        {.uri = "/api/selection", .method = HTTP_POST, .handler = selection_post_handler},
         {.uri = "/api/screenshot", .method = HTTP_GET, .handler = screenshot_handler},
         {.uri = "/api/bench", .method = HTTP_GET, .handler = bench_handler},
         {.uri = "/api/perf", .method = HTTP_GET, .handler = perf_handler},

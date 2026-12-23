@@ -51,6 +51,27 @@ static const int RESO_MAX_ENERGY[9] = {0, 1000, 1500, 2000, 2500, 3000, 4000, 50
 static model_map_t *s_map;
 static model_portal_detail_t *s_detail;
 static char s_selected[MODEL_GUID_LEN];
+
+/* 板子上點選 Portal 的事件：LVGL 任務寫、HTTP 任務讀 */
+static portMUX_TYPE s_sel_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_sel_seq;
+static char s_sel_guid[MODEL_GUID_LEN];
+
+static void selection_event(const char *guid)
+{
+    taskENTER_CRITICAL(&s_sel_lock);
+    strlcpy(s_sel_guid, guid, sizeof(s_sel_guid));
+    s_sel_seq++;
+    taskEXIT_CRITICAL(&s_sel_lock);
+}
+
+void ui_get_selection_event(uint32_t *seq, char *guid, size_t guid_len)
+{
+    taskENTER_CRITICAL(&s_sel_lock);
+    *seq = s_sel_seq;
+    strlcpy(guid, s_sel_guid, guid_len);
+    taskEXIT_CRITICAL(&s_sel_lock);
+}
 static int64_t s_map_time_us = -1;
 
 /* 檢視：螢幕座標 = off + scale * 投影座標（相對地圖物件左上角） */
@@ -1300,6 +1321,7 @@ static void panel_close_cb(lv_event_t *e)
 {
     (void)e;
     s_selected[0] = '\0';
+    selection_event("");
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
     cache_invalidate();
     lv_obj_invalidate(s_map_obj);
@@ -1330,8 +1352,10 @@ static void select_at(lv_point_t pt)
 
     if (best && best->guid[0]) {
         strlcpy(s_selected, best->guid, sizeof(s_selected));
+        selection_event(best->guid);
         panel_show();
     } else {
+        if (s_selected[0]) selection_event("");   /* 原本就沒選的話，點空白處不用通知 IITC */
         s_selected[0] = '\0';
         lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
     }
@@ -1806,6 +1830,22 @@ bool ui_bench(int frames, int *full_ms, int *cache_ms, int *drag_ms, int layer_m
 void ui_map_changed(void)
 {
     if (s_map_obj) lv_obj_invalidate(s_map_obj);
+}
+
+void ui_select_from_iitc(const char *guid)
+{
+    if (!lvgl_port_lock(0)) return;
+    if (strcmp(guid, s_selected) != 0) {
+        strlcpy(s_selected, guid, sizeof(s_selected));
+        if (s_selected[0]) {
+            panel_show();   /* 板子上沒有這個 Portal 的資料時會自己關掉 */
+        } else {
+            lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
+        }
+        cache_invalidate();
+        lv_obj_invalidate(s_map_obj);
+    }
+    lvgl_port_unlock();
 }
 
 void ui_set_portal(model_portal_detail_t *d)

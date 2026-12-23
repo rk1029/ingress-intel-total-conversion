@@ -21,7 +21,8 @@ IITC 是在 `intel.ingress.com` 頁面裡執行的 JS userscript，需要 Google
 
 ```
 IITC（瀏覽器／IITC Mobile）
-  └ plugins/esp32-display.js ──HTTPS POST /api/map, /api/portal──▶ ESP32：esp_https_server → cJSON → LVGL
+  └ plugins/esp32-display.js ──HTTPS POST /api/map, /api/portal──▶ ESP32：esp_https_server → 解析進 PSRAM → LVGL
+                             ◀──GET /api/selection（每秒輪詢）──── 板子上點的 Portal
 ```
 
 ## 2. 檔案
@@ -73,7 +74,8 @@ IITC（瀏覽器／IITC Mobile）
 - 不處理跨換日線的 Link／Field。
 - Wi-Fi 掃描結果在系統事件任務裡整理，那個任務的 stack 只有約 2.3 KB，大一點的暫存要放靜態區（實測放 stack 會當機重開）。
 - `httpd` 預設最多 8 個 URI handler，超過的會默默註冊失敗（已改成 12）。
-- 在板子上點 Portal 不會回傳給 IITC，資料只有 IITC → 板子單向。
+- 板子上點 Portal 靠 plugin 每秒輪詢 `GET /api/selection`，所以 IITC 最多晚約 1 秒才選取；IITC 的分頁在背景時不輪詢。
+  板子點的 Portal 如果不在 IITC 目前的畫面裡（在板子上拖遠了），IITC 會選取並抓詳細資料，但不會移動地圖。
 - CartoDB 每次回應都回 `Connection: close`，每張圖磚都要重新做 TLS 握手，一張約 0.6 秒；Esri 會保留連線，一張約 0.15 秒。
   開 `CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS` 加速會和 `MBEDTLS_DYNAMIC_BUFFER` 衝突，關連線時弄壞 heap（實測），所以沒開。
 - IITC 內建的 CARTO 金鑰會用完每月額度（2026-12 實測回 429），這時板子自動改用 Esri 深灰底圖。
@@ -84,13 +86,12 @@ IITC（瀏覽器／IITC Mobile）
 
 1. **實機確認 Wi-Fi 畫面還沒測到的部分**：用手指操作掃描、選網路、輸入密碼；連一個真的隱藏網路；
    「忘記這個網路」後重開機，確認不會退回 menuconfig 的預設網路。這幾項只用暫時的測試介面和截圖驗證過。
-2. **板子 → IITC 雙向**：plugin 輪詢 `GET /api/events`，在板子上點 Portal 時，IITC 跟著選取。
-3. **收地圖不再整份讀進記憶體**：現在原文要一整塊連續的 PSRAM（上限 1 MB），很大的地圖要先釋放圖磚快取才放得下，
+2. **收地圖不再整份讀進記憶體**：現在原文要一整塊連續的 PSRAM（上限 1 MB），很大的地圖要先釋放圖磚快取才放得下，
    底圖會消失約 2 秒。改成從 socket 邊收邊解析，就不用這塊緩衝區；`model.c` 的解析器要改成可以分段補資料，陣列也要改成先配置再縮小。
-4. **縮小時 Portal 太擠**：z15 以下 Portal 圓點互相重疊，可以在低縮放時畫小一點，或只畫等級高的。
-5. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
-6. **資訊面板會蓋住右下角的底圖出處**：面板打開時，出處可以移到左邊。
-7. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
+3. **縮小時 Portal 太擠**：z15 以下 Portal 圓點互相重疊，可以在低縮放時畫小一點，或只畫等級高的。
+4. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
+5. **資訊面板會蓋住右下角的底圖出處**：面板打開時，出處可以移到左邊。
+6. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
    最低只剩 11 KB。要把 Wi-Fi／lwIP 的緩衝區移到 PSRAM 才適合升級（程式已經改用 `strlcpy`，能直接用 5.5 編譯）。
 
 不建議再做的（已經實測過）：
@@ -130,6 +131,8 @@ IITC（瀏覽器／IITC Mobile）
 - 圖磚改成兩條連線同時下載：換到新地點載滿 12 張，沒去過的地點 5.4 → 3.2 秒，去過的 1.5 → 1.1 秒；拖曳手感不受影響。
 - 下載失敗或拖曳時被丟掉的圖磚，畫面靜止時每 3 秒重新要求，不會一直留著黑塊。
 - plugin 跑 ESLint，修正唯一一處 Prettier 排版問題。
+- 板子上點 Portal，IITC 跟著選取（plugin 0.3.0，輪詢 `GET /api/selection`）；IITC 選取或關掉 Portal 資訊，
+  板子也跟著（plugin 0.3.1，`portalSelected` hook → `POST /api/selection`）。
 
 ## 7. 建置環境備註
 

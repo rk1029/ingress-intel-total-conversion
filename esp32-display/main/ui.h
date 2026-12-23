@@ -35,6 +35,18 @@ bool ui_bench(int frames, int *full_ms, int *cache_ms, int *drag_ms, int layer_m
 /** 顯示 Portal 詳細資料（UI 接手 d）。可在任何任務呼叫。 */
 void ui_set_portal(model_portal_detail_t *d);
 
+/*
+ * 使用者在板子上點選或取消選取 Portal 的最新一次事件，給 IITC 跟著選取（GET /api/selection）。
+ * seq 每次事件加一；guid 空字串代表取消選取。IITC 那邊選的 Portal 不算事件，避免來回觸發。
+ */
+void ui_get_selection_event(uint32_t *seq, char *guid, size_t guid_len);
+
+/*
+ * IITC 選取或取消選取 Portal（POST /api/selection）：板子跟著選取、打開或關掉資訊面板。
+ * 不算板子的事件，不會再回傳給 IITC。
+ */
+void ui_select_from_iitc(const char *guid);
+
 #ifdef __cplusplus
 }
 #endif
