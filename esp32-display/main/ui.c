@@ -13,6 +13,7 @@
 #include "tiles.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "ui_wifi.h"
 #include "wifi.h"
 
 #define BAR_H    40
@@ -1332,6 +1333,14 @@ static void cache_idle_cb(lv_timer_t *t)
     if (cache_render() && was_valid) lv_obj_invalidate(s_map_obj);
 }
 
+static bool s_wifi_prompted;   /* 這次斷線已經自動打開過 Wi-Fi 畫面 */
+
+static void status_bar_click_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_wifi_open(false);
+}
+
 static void status_timer_cb(lv_timer_t *t)
 {
     (void)t;
@@ -1349,18 +1358,30 @@ static void status_timer_cb(lv_timer_t *t)
                                   ip, ip);
         }
         break;
+    case WIFI_STARTING:
     case WIFI_CONNECTING:
         lv_label_set_text(s_status_left, LV_SYMBOL_WIFI "  connecting...");
         break;
-    default:
-        lv_label_set_text(s_status_left, LV_SYMBOL_WARNING "  Wi-Fi not set (idf.py menuconfig)");
-        if (!s_map) {
-            lv_label_set_text(s_empty_label,
-                              "Wi-Fi is not configured\n\n"
-                              "Set the SSID and password in\n"
-                              "idf.py menuconfig -> IITC display, then flash again");
-        }
+    case WIFI_FAILED:
+        lv_label_set_text(s_status_left, LV_SYMBOL_WARNING "  Wi-Fi: cannot connect (tap here)");
+        if (!s_map) lv_label_set_text(s_empty_label, "Cannot connect to Wi-Fi\n\nTap the status bar to choose a network");
         break;
+    default:
+        lv_label_set_text(s_status_left, LV_SYMBOL_WARNING "  Wi-Fi not set (tap here)");
+        if (!s_map) lv_label_set_text(s_empty_label, "Wi-Fi is not set\n\nTap the status bar to choose a network");
+        break;
+    }
+
+    /*
+     * 沒有存網路，或存的網路連不上：自動打開 Wi-Fi 畫面（每次斷線只開一次，使用者關掉就不再跳出來，
+     * 之後要設定請點狀態列）。連上之後重新算。
+     */
+    const wifi_state_t st = wifi_status(NULL, 0);
+    if (st == WIFI_CONNECTED) {
+        s_wifi_prompted = false;
+    } else if ((st == WIFI_NOT_CONFIGURED || st == WIFI_FAILED) && !s_wifi_prompted && !ui_wifi_is_open()) {
+        s_wifi_prompted = true;
+        ui_wifi_open(true);
     }
 
     if (s_map) {
@@ -1429,6 +1450,10 @@ void ui_create(void)
     lv_obj_set_style_text_color(s_status_left, lv_color_hex(COLOR_ACCENT), 0);
     lv_obj_align(s_status_left, LV_ALIGN_LEFT_MID, 10, 0);
     lv_label_set_text(s_status_left, "IITC display");
+    /* 點狀態列左邊（Wi-Fi 和網址）打開 Wi-Fi 設定；觸控範圍往外放大，比較好點 */
+    lv_obj_add_flag(s_status_left, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(s_status_left, 12);
+    lv_obj_add_event_cb(s_status_left, status_bar_click_cb, LV_EVENT_CLICKED, NULL);
 
     /* 右邊一排：R、E、M 各用陣營顏色，後面接 Link／Field 數和更新時間 */
     lv_obj_t *row = lv_obj_create(bar);

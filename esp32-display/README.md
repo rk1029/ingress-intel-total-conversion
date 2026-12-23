@@ -35,6 +35,16 @@ Waveshare 官方的 [waveshareteam/ESP32-S3-Touch-LCD-7](https://github.com/wave
 - 縮放到 16 以上（同 IITC 的 portal-names plugin）時，Portal 下方顯示名稱；名稱重疊時先留選取中的和等級高的
 - 點 Portal：右側顯示等級、陣營、血量、共振器數量；在 IITC 選過的 Portal 會多顯示 Mod 和共振器
 - 上方狀態列：IP、各陣營 Portal 數、Link／Field 數、IITC 縮放等級、資料多久前更新
+- 點狀態列左邊（Wi-Fi 和網址）：打開 Wi-Fi 設定畫面，見下面的「Wi-Fi 設定」
+
+## Wi-Fi 設定
+
+- 開機時先連 NVS 裡存的網路；NVS 沒有時用 menuconfig 填的預設值（可以留空）。
+- 沒有任何網路、或存的網路連續 4 次連不上時，自動打開 **Wi-Fi 畫面**：列出附近的網路（中文 SSID 用 TrueType 字型顯示，
+  同名的只留訊號最強的；隱藏網路不列），點一個、用螢幕鍵盤輸入密碼後連線。**連上才把帳密存進 NVS**，連不上就換回原本存著的網路。
+- 自動打開的畫面不會暫停背景重試（每 15 秒試一次存著的網路），連回去就自己關掉，例如路由器重開時；
+  使用者一按掃描或選網路，就暫停重試（連線中沒辦法掃描），直到關掉畫面。
+- 密碼存在 NVS，沒有加密（沒開 NVS encryption）。
 
 IITC 只是定時重新整理、畫面位置沒變時，會保留在板子上拖曳和縮放後的檢視；IITC 移動地圖後，板子跟著換到新的範圍。
 
@@ -45,7 +55,7 @@ IITC 只是定時重新整理、畫面位置沒變時，會保留在板子上拖
 ```sh
 cd esp32-display
 idf.py set-target esp32s3
-idf.py menuconfig        # IITC display → Wi-Fi SSID、密碼
+idf.py menuconfig        # 選填：IITC display → 預設的 Wi-Fi SSID、密碼
 idf.py build flash monitor
 ```
 
@@ -193,4 +203,4 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 - 板子只顯示 IITC 送來的資料，不能自己向 Intel 要資料；在板子上平移到 IITC 範圍外，只有底圖，沒有 Portal、Link、Field。
 - Google 底圖沒辦法在板子上顯示（只能透過 Google Maps 的 JavaScript API 使用），改用 CartoDB Dark Matter。
 - 跨換日線（經度 ±180°）的 Link／Field 不處理。
-- Wi-Fi 帳密在編譯時設定（menuconfig）。
+- Wi-Fi 只支援 WPA／WPA2／WPA3 個人版和開放網路，不支援企業版（802.1X）和隱藏網路。

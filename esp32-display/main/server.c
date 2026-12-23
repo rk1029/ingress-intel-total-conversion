@@ -295,6 +295,7 @@ static void register_handlers(httpd_handle_t h)
 static void tune(httpd_config_t *c)
 {
     c->uri_match_fn = httpd_uri_match_wildcard;
+    c->max_uri_handlers = 12;   /* 預設 8 個，超過的會默默註冊失敗 */
     c->stack_size = 10240;          /* cJSON 解析在這個任務裡做 */
     c->max_open_sockets = 3;
     c->lru_purge_enable = true;
