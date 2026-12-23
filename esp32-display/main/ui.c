@@ -56,11 +56,14 @@ static char s_selected[MODEL_GUID_LEN];
 static portMUX_TYPE s_sel_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t s_sel_seq;
 static char s_sel_guid[MODEL_GUID_LEN];
+static int32_t s_sel_lat_e6, s_sel_lng_e6;   /* 點的 Portal 的座標，IITC 畫面外時 plugin 移過去用 */
 
-static void selection_event(const char *guid)
+static void selection_event(const char *guid, int32_t lat_e6, int32_t lng_e6)
 {
     taskENTER_CRITICAL(&s_sel_lock);
     strlcpy(s_sel_guid, guid, sizeof(s_sel_guid));
+    s_sel_lat_e6 = lat_e6;
+    s_sel_lng_e6 = lng_e6;
     s_sel_seq++;
     taskEXIT_CRITICAL(&s_sel_lock);
 }
@@ -80,11 +83,13 @@ static bool iitc_connected(void)
     return t && (uint32_t)(esp_timer_get_time() / 1000) - t < IITC_POLL_FRESH_MS + 1000;
 }
 
-void ui_get_selection_event(uint32_t *seq, char *guid, size_t guid_len)
+void ui_get_selection_event(uint32_t *seq, char *guid, size_t guid_len, int32_t *lat_e6, int32_t *lng_e6)
 {
     taskENTER_CRITICAL(&s_sel_lock);
     *seq = s_sel_seq;
     strlcpy(guid, s_sel_guid, guid_len);
+    *lat_e6 = s_sel_lat_e6;
+    *lng_e6 = s_sel_lng_e6;
     taskEXIT_CRITICAL(&s_sel_lock);
 }
 static int64_t s_map_time_us = -1;
@@ -1341,7 +1346,7 @@ static void panel_close_cb(lv_event_t *e)
 {
     (void)e;
     s_selected[0] = '\0';
-    selection_event("");
+    selection_event("", 0, 0);
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
     cache_invalidate();
     lv_obj_invalidate(s_map_obj);
@@ -1372,10 +1377,10 @@ static void select_at(lv_point_t pt)
 
     if (best && best->guid[0]) {
         strlcpy(s_selected, best->guid, sizeof(s_selected));
-        selection_event(best->guid);
+        selection_event(best->guid, best->lat_e6, best->lng_e6);
         panel_show();
     } else {
-        if (s_selected[0]) selection_event("");   /* 原本就沒選的話，點空白處不用通知 IITC */
+        if (s_selected[0]) selection_event("", 0, 0);   /* 原本就沒選的話，點空白處不用通知 IITC */
         s_selected[0] = '\0';
         lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
     }

@@ -293,11 +293,14 @@ static esp_err_t selection_handler(httpd_req_t *req)
     if (!boot) boot = esp_random() | 1;
     uint32_t seq;
     char guid[MODEL_GUID_LEN];
-    ui_get_selection_event(&seq, guid, sizeof(guid));
+    int32_t lat_e6, lng_e6;
+    ui_get_selection_event(&seq, guid, sizeof(guid), &lat_e6, &lng_e6);
     ui_iitc_polled();
 
-    char buf[64 + MODEL_GUID_LEN];
-    snprintf(buf, sizeof(buf), "{\"boot\":%" PRIu32 ",\"seq\":%" PRIu32 ",\"guid\":\"%s\"}", boot, seq, guid);
+    char buf[96 + MODEL_GUID_LEN];
+    snprintf(buf, sizeof(buf),
+             "{\"boot\":%" PRIu32 ",\"seq\":%" PRIu32 ",\"guid\":\"%s\",\"latE6\":%" PRId32 ",\"lngE6\":%" PRId32 "}",
+             boot, seq, guid, lat_e6, lng_e6);
     add_cors(req);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");

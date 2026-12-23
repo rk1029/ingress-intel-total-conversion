@@ -126,6 +126,8 @@ IITC Mobile 沒有這一步，第一次送資料時會跳出「SSL Certificate E
 | 點 Portal | 右側打開資訊面板：名稱、等級、陣營、血量、共振器。IITC 也會跟著選取這個 Portal，約 1 秒內抓到詳細資料後，面板會多顯示 Mod 和共振器 |
 | 關掉面板、點空白處 | 取消選取，IITC 也跟著取消 |
 
+點的 Portal 如果在 IITC 畫面外（在板子上拖遠了），IITC 會移過去；IITC 重新整理後，板子的畫面也會以這個 Portal 為中心、回到 IITC 的縮放。
+
 反過來也一樣：在 IITC 點別的 Portal，板子會跟著選取並打開面板；在 IITC 關掉 Portal 資訊，板子的面板也會關掉。
 
 畫面上看得到：

@@ -175,10 +175,12 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 `GET /api/status` 回傳收到的次數、距上次更新的毫秒數、剩餘記憶體和圖磚數（快取中、成功、失敗），
 以及圖磚的平均／最長下載時間、平均解碼時間和開過幾條連線（`downloadAvgMs`、`downloadMaxMs`、`decodeAvgMs`、`connects`）。
 
-`GET /api/selection` 回傳板子上最新一次點選 Portal 的事件：`{"boot": 3895884737, "seq": 2, "guid": "..."}`。
+`GET /api/selection` 回傳板子上最新一次點選 Portal 的事件：`{"boot": 3895884737, "seq": 2, "guid": "...", "latE6": 24830000, "lngE6": 121010000}`。
 每點一個 Portal（或關掉面板、點空白處取消選取，這時 `guid` 是空字串）`seq` 加一；IITC 送過來的選取不算事件，避免來回觸發。
 `boot` 是開機時的亂數，板子重開後 `seq` 從 0 算起。plugin 每秒輪詢一次（分頁在背景時不問），
 只對第一次回應之後的新事件呼叫 `window.renderPortalDetails(guid)`，所以打開 IITC 或板子重開都不會改掉 IITC 目前的選取。
+點的 Portal 不在 IITC 目前的畫面裡時（在板子上拖遠了），plugin（0.4.0 以後）先用 `latE6`／`lngE6` 把 IITC 平移過去、縮放不變；
+IITC 重新整理後送來的新地圖以這個 Portal 為中心，板子的檢視也跟著回到 IITC 的範圍。
 這是 GET、沒有自訂 header，不需要 CORS 預檢；瀏覽器會沿用同一條 HTTPS 連線。
 
 `POST /api/selection`：`{"v": 1, "guid": "..."}`，IITC 選取了別的 Portal 或關掉 Portal 資訊（`guid` 空字串）時，

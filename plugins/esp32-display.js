@@ -1,13 +1,17 @@
 // @author         rk1029
 // @name           ESP32 display
 // @category       Misc
-// @version        0.3.1
+// @version        0.4.0
 // @description    Send the portals, links and fields of the current view to an ESP32-S3-Touch-LCD-7 on the local network (see esp32-display/README.md).
 
 /* exported setup, changelog --eslint */
 /* global IITC, L -- eslint */
 
 var changelog = [
+  {
+    version: '0.4.0',
+    changes: ['A portal tapped on the device outside the IITC view moves the IITC map to it'],
+  },
   {
     version: '0.3.1',
     changes: ['Selecting or closing a portal in IITC does the same on the device'],
@@ -372,7 +376,10 @@ self.onPortalDetailsUpdated = function (data) {
  * Follows a portal tapped (or deselected) on the device. Only events newer than the first answer count,
  * so opening IITC or restarting the device does not change the selection.
  *
- * @param {{boot: number, seq: number, guid: string}} event
+ * A tapped portal outside the IITC view pans the map to it (keeping the zoom); the device then gets the new map,
+ * centred on that portal.
+ *
+ * @param {{boot: number, seq: number, guid: string, latE6: number, lngE6: number}} event
  */
 self.applySelection = function (event) {
   const known = self._poll.boot === event.boot;
@@ -381,6 +388,10 @@ self.applySelection = function (event) {
   self._poll.seq = event.seq;
   if (!changed) return;
   const guid = event.guid || null;
+  if (guid && (event.latE6 || event.lngE6)) {
+    const latlng = L.latLng(event.latE6 / 1e6, event.lngE6 / 1e6);
+    if (!window.map.getBounds().contains(latlng)) window.map.panTo(latlng);
+  }
   if (window.selectedPortal !== guid) window.renderPortalDetails(guid);
 };
 
