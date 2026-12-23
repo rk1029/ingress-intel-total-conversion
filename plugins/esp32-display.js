@@ -199,7 +199,9 @@ self.buildMapPayload = function () {
     if (fields.length >= self.MAX_FIELDS) break;
     const f = window.fields[guid];
     const pts = f.options.data.points;
-    if (!boxHit(box, pts.map((pt) => pt.latE6), pts.map((pt) => pt.lngE6))) continue;
+    const lats = pts.map((pt) => pt.latE6);
+    const lngs = pts.map((pt) => pt.lngE6);
+    if (!boxHit(box, lats, lngs)) continue;
     fields.push([pts[0].latE6, pts[0].lngE6, pts[1].latE6, pts[1].lngE6, pts[2].latE6, pts[2].lngE6, f.options.team]);
   }
 
