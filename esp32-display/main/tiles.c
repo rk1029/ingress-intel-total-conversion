@@ -24,7 +24,7 @@ static const char *TAG = "tiles";
 #define QUEUE_LEN       24
 /* 同時下載的條數：一條在等網路時，另一條可以下載或解碼 */
 #define WORKERS         2
-#define RETRY_FAILED_US (30 * 1000 * 1000)
+#define RETRY_FAILED_US (10 * 1000 * 1000)
 /* 只下載最近兩幀還要用的圖磚；拖曳時滑過去的就不抓了 */
 #define WANTED_FRAMES   2
 #define JPEG_POOL       4096

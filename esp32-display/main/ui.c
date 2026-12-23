@@ -1059,6 +1059,23 @@ static bool cache_patch_tiles(void)
     return true;
 }
 
+/*
+ * 畫面上還缺的圖磚再要一次。圖磚只在重畫時才會要求下載：下載失敗（要等一段時間才能重試），
+ * 或拖曳時被丟掉的請求，畫面靜止之後就沒有人再要，那一格會一直是黑的（實測）。
+ */
+static void request_missing_tiles(void)
+{
+    if (!s_map || !s_missing_n) return;
+    int zmin, zmax;
+    if (!tiles_zoom_range(&zmin, &zmax)) return;
+    int tz = s_map->zoom + (int)lroundf(log2f(s_scale));
+    if (tz > zmax) tz = zmax;
+    if (tz < zmin) tz = zmin;
+    for (int i = 0; i < s_missing_n; i++) {
+        if (s_missing[i].z == tz) tiles_get(s_missing[i].z, s_missing[i].x, s_missing[i].y, true);
+    }
+}
+
 static void cache_scroll(void)
 {
     const int64_t t0 = esp_timer_get_time();
@@ -1387,6 +1404,12 @@ static void zoom_fit_cb(lv_event_t *e)
 static void tiles_timer_cb(lv_timer_t *t)
 {
     (void)t;
+    static int64_t last_retry_us;
+    const int64_t now = esp_timer_get_time();
+    if (s_missing_n && !s_pressed && now - last_retry_us > 3 * 1000 * 1000) {
+        last_retry_us = now;
+        request_missing_tiles();
+    }
     if (!tiles_take_dirty()) return;
     /* 不作廢快取：下載好的那幾格直接補畫進快取，拖曳中也馬上看得到 */
     cache_patch_tiles();
