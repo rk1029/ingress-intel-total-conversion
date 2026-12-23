@@ -100,6 +100,8 @@ IITC（瀏覽器／IITC Mobile）
    （v5.3.6 約 76 KB），同樣的壓力測試最低約 22 KB（以前 11 KB；v5.3.6 是 58 KB）。還差的部分：v5.5 的圖磚下載（HTTPS client）
    每次下載會多用內部 RAM（載入圖磚後空閒從 71 掉到 58 KB），開機後的最低值也比 v5.3.6 低。另外 v5.5 的 `minInternal` 在 `app_main`
    開始前就比空閒少約 32 KB，開機時的最低值不能直接拿來比。要升級的話，先查 HTTPS client 在 v5.5 把什麼放進內部 RAM。
+   v5.5.7 測完已經從這台 Mac 刪掉（約 2 GB；硬碟只剩約 16 GB），要再測得重新安裝。測的時候用另一個建置資料夾和 sdkconfig
+   （`idf.py -B <dir> -D SDKCONFIG=<dir>/sdkconfig`），結束後把 `dependencies.lock` 還原成 5.3.6 的版本（它會被改寫成 5.5.7）。
 
 不建議再做的（已經實測過）：
 
