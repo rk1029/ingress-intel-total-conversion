@@ -142,18 +142,87 @@ static void update_status(void)
 
 /* ---------- 網路清單 ---------- */
 
+static void forget_confirm_cb(lv_event_t *e)
+{
+    lv_obj_t *mbox = lv_event_get_user_data(e);
+    const bool yes = lv_obj_get_user_data(lv_event_get_target(e)) != NULL;
+    lv_msgbox_close(mbox);
+    if (!yes || !s_root) return;
+    wifi_forget();
+    show_list();
+    set_status(COLOR_TEXT, "Network forgotten. Choose one below.");
+}
+
+static void forget_cb(lv_event_t *e)
+{
+    (void)e;
+    user_took_over();
+    char ssid[33];
+    wifi_get_ssid(ssid, sizeof(ssid));
+    if (!ssid[0]) return;
+    lv_obj_t *mbox = lv_msgbox_create(NULL);   /* NULL：蓋在最上層，後面變暗、點不到 */
+    lv_obj_set_width(mbox, 460);
+    lv_obj_t *title = lv_msgbox_add_title(mbox, "Forget this network?");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_t *text = lv_msgbox_add_text(mbox, ssid);
+    lv_obj_set_style_text_font(text, font_text(), 0);
+    lv_obj_t *hint = lv_msgbox_add_text(mbox, "The display disconnects and will not reconnect by itself.");
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_16, 0);
+    lv_obj_t *cancel = lv_msgbox_add_footer_button(mbox, "Cancel");
+    lv_obj_set_style_text_font(cancel, &lv_font_montserrat_20, 0);
+    lv_obj_set_size(cancel, 150, 48);
+    lv_obj_add_event_cb(cancel, forget_confirm_cb, LV_EVENT_CLICKED, mbox);
+    lv_obj_t *forget = lv_msgbox_add_footer_button(mbox, "Forget");
+    lv_obj_set_style_text_font(forget, &lv_font_montserrat_20, 0);
+    lv_obj_set_size(forget, 150, 48);
+    lv_obj_set_style_bg_color(forget, lv_color_hex(0xB3261E), 0);
+    lv_obj_set_user_data(forget, (void *)1);
+    lv_obj_add_event_cb(forget, forget_confirm_cb, LV_EVENT_CLICKED, mbox);
+}
+
+/*
+ * 清單最上面一列：存著的網路和「Forget」按鈕。
+ * 存著的網路不在附近（掃描不到）時也忘得掉。
+ */
+static void add_saved_row(void)
+{
+    char ssid[33];
+    wifi_get_ssid(ssid, sizeof(ssid));
+    if (!ssid[0]) return;
+    lv_obj_t *row = lv_obj_create(s_list);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, lv_pct(100), 52);
+    lv_obj_set_style_pad_hor(row, 4, 0);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *l = lv_label_create(row);
+    lv_obj_set_flex_grow(l, 1);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(l, font_text(), 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(COLOR_DIM), 0);
+    lv_label_set_text_fmt(l, "Saved network: %s", ssid);
+    make_text_button(row, LV_SYMBOL_TRASH "  Forget", forget_cb, NULL);
+}
+
+/* 清空清單：最上面是存著的網路，下面接一行灰字（msg 為 NULL 就不加） */
+static void list_reset(const char *msg)
+{
+    lv_obj_clean(s_list);
+    add_saved_row();
+    if (!msg) return;
+    lv_obj_t *l = lv_label_create(s_list);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(COLOR_DIM), 0);
+    lv_label_set_text(l, msg);
+}
+
 static void rescan(void)
 {
     s_listed = false;
     s_scan_retry = 0;
     if (!wifi_scan_start()) s_scan_retry = 1;
-    if (s_view == VIEW_LIST && s_list) {
-        lv_obj_clean(s_list);
-        lv_obj_t *l = lv_label_create(s_list);
-        lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
-        lv_obj_set_style_text_color(l, lv_color_hex(COLOR_DIM), 0);
-        lv_label_set_text(l, LV_SYMBOL_REFRESH "  Scanning...");
-    }
+    if (s_view == VIEW_LIST && s_list) list_reset(LV_SYMBOL_REFRESH "  Scanning...");
 }
 
 static void rescan_cb(lv_event_t *e)
@@ -191,14 +260,11 @@ static void fill_list(void)
     char current[33];
     wifi_get_ssid(current, sizeof(current));
     const bool connected = wifi_status(NULL, 0) == WIFI_CONNECTED;
-    lv_obj_clean(s_list);
     if (s_ap_count == 0) {
-        lv_obj_t *l = lv_label_create(s_list);
-        lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
-        lv_obj_set_style_text_color(l, lv_color_hex(COLOR_DIM), 0);
-        lv_label_set_text(l, "No networks found. Tap " LV_SYMBOL_REFRESH " to scan again.");
+        list_reset("No networks found. Tap " LV_SYMBOL_REFRESH " to scan again.");
         return;
     }
+    list_reset(NULL);
     for (int i = 0; i < s_ap_count; i++) {
         const wifi_ap_t *ap = &s_aps[i];
         lv_obj_t *item = lv_button_create(s_list);
@@ -246,10 +312,7 @@ static void show_list(void)
     if (s_listed) {
         fill_list();
     } else {
-        lv_obj_t *l = lv_label_create(s_list);
-        lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
-        lv_obj_set_style_text_color(l, lv_color_hex(COLOR_DIM), 0);
-        lv_label_set_text(l, LV_SYMBOL_REFRESH "  Scanning...");
+        list_reset(LV_SYMBOL_REFRESH "  Scanning...");
     }
     update_status();
 }

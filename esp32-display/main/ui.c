@@ -1379,6 +1379,8 @@ static void status_timer_cb(lv_timer_t *t)
     const wifi_state_t st = wifi_status(NULL, 0);
     if (st == WIFI_CONNECTED) {
         s_wifi_prompted = false;
+    } else if (ui_wifi_is_open()) {
+        s_wifi_prompted = true;   /* 畫面開著（例如剛忘記網路）：使用者關掉後不要馬上又跳出來 */
     } else if ((st == WIFI_NOT_CONFIGURED || st == WIFI_FAILED) && !s_wifi_prompted && !ui_wifi_is_open()) {
         s_wifi_prompted = true;
         ui_wifi_open(true);

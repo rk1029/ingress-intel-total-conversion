@@ -31,7 +31,7 @@ IITC（瀏覽器／IITC Mobile）
 | `plugins/esp32-display.js` | IITC plugin：設定對話框（裝置位址存 localStorage）；`mapDataRefreshEnd` 後 1 秒送地圖，`portalDetailsUpdated` 時送 Portal 詳細資料 |
 | `esp32-display/main/board.c/.h` | 來自 Waveshare 官方範例：I2C、CH422G、ST7262 RGB 時序、GT911、esp_lvgl_port（direct mode + bounce buffer，LVGL 和 LCD 中斷都在 Core 1） |
 | `main/main.c` | 開機順序：NVS → board → 字型 → UI → Wi-Fi（拿 LVGL 鎖，避免寫 Flash 時讀字型）→ 背光 → server |
-| `main/wifi.c` | STA 連線，帳密存 NVS（沒有時用 Kconfig 的預設值）；掃描、連到指定網路（連上才存）、連不上時每 15 秒重試；mDNS `iitc-display.local` |
+| `main/wifi.c` | STA 連線，帳密存 NVS（沒有時用 Kconfig 的預設值）；掃描、連到指定網路（連上才存）、忘記網路（NVS 留空的 SSID，不再退回 Kconfig 預設值）、連不上時每 15 秒重試；mDNS `iitc-display.local` |
 | `main/ui_wifi.c/.h` | Wi-Fi 畫面（`lv_layer_top` 上的全螢幕物件，關掉就刪掉）：網路清單、螢幕鍵盤輸入密碼、連線結果。沒有網路或連不上時由 `ui.c` 的狀態計時器自動打開，點狀態列左邊也能打開 |
 | `main/server.c` | HTTPS 443 + HTTP 80，CORS 和 `Access-Control-Allow-Private-Network`；body 讀進 PSRAM（上限 1 MB）；在 Core 0 執行 |
 | `main/model.c/.h` | 地圖用自己寫的串流解析器直接讀進 model（cJSON 的樹太大，見下面）；Portal 詳細資料用 cJSON（hook 到 PSRAM）。座標在解析時就投影成「相對 IITC 中心的像素」，用 float 存 |
@@ -74,7 +74,7 @@ IITC（瀏覽器／IITC Mobile）
 
 ## 6. 可能的下一步
 
-- 支援隱藏網路（手動輸入 SSID）和「忘記這個網路」。
+- 支援隱藏網路（手動輸入 SSID）。
 - 板子 → IITC 雙向：plugin 輪詢 `GET /api/events`，在板子上點 Portal 時，IITC 跟著選取。
 - 圖磚下載：每張都要重新 TLS 握手（約 0.6 秒）。可以試著同時開兩條下載，或換成保留連線的圖磚來源。
 

@@ -55,16 +55,21 @@ static void apply_config(void)
 static void load_credentials(void)
 {
     nvs_handle_t h;
+    bool in_nvs = false;   /* NVS 有 ssid 這個值（忘記網路後是空字串）：就不用 menuconfig 的預設值 */
+    s_has_creds = false;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         size_t n1 = sizeof(s_ssid), n2 = sizeof(s_pass);
-        if (nvs_get_str(h, "ssid", s_ssid, &n1) == ESP_OK && s_ssid[0]) {
-            if (nvs_get_str(h, "pass", s_pass, &n2) != ESP_OK) s_pass[0] = '\0';
-            s_has_creds = true;
-            ESP_LOGI(TAG, "saved network: %s", s_ssid);
+        if (nvs_get_str(h, "ssid", s_ssid, &n1) == ESP_OK) {
+            in_nvs = true;
+            if (s_ssid[0]) {
+                if (nvs_get_str(h, "pass", s_pass, &n2) != ESP_OK) s_pass[0] = '\0';
+                s_has_creds = true;
+                ESP_LOGI(TAG, "saved network: %s", s_ssid);
+            }
         }
         nvs_close(h);
     }
-    if (!s_has_creds && CONFIG_IITC_WIFI_SSID[0]) {
+    if (!in_nvs && CONFIG_IITC_WIFI_SSID[0]) {
         strlcpy(s_ssid, CONFIG_IITC_WIFI_SSID, sizeof(s_ssid));
         strlcpy(s_pass, CONFIG_IITC_WIFI_PASSWORD, sizeof(s_pass));
         s_has_creds = true;
@@ -156,6 +161,11 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             s_fails = 0;
             apply_config();
             connect_now();
+            return;
+        }
+        if (!s_has_creds && !s_user_attempt) {
+            /* 忘記網路後斷線：不重試 */
+            s_state = WIFI_NOT_CONFIGURED;
             return;
         }
         if (s_state == WIFI_CONNECTED) s_fails = 0;   /* 本來連著，斷線了：重新算 */
@@ -321,6 +331,33 @@ void wifi_connect_to(const char *ssid, const char *pass)
     }
     apply_config();
     connect_now();
+}
+
+void wifi_forget(void)
+{
+    esp_timer_stop(s_retry_timer);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        /* 留一個空的 ssid（不是刪掉）：重開機後也不會退回 menuconfig 的預設網路 */
+        nvs_set_str(h, "ssid", "");
+        nvs_erase_key(h, "pass");
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    const wifi_state_t st = s_state;
+    ESP_LOGI(TAG, "forgot network %s", s_ssid);
+    portENTER_CRITICAL(&s_lock);
+    s_ssid[0] = '\0';
+    s_pass[0] = '\0';
+    s_has_creds = false;
+    s_user_attempt = false;
+    s_save_on_connect = false;
+    s_switching = false;
+    portEXIT_CRITICAL(&s_lock);
+    s_fails = 0;
+    s_reason = 0;
+    s_state = WIFI_NOT_CONFIGURED;
+    if (st == WIFI_CONNECTED || st == WIFI_CONNECTING) esp_wifi_disconnect();
 }
 
 void wifi_set_paused(bool paused)

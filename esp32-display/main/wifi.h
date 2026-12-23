@@ -51,6 +51,9 @@ int wifi_scan_get(wifi_ap_t *out, int max, bool *done);
 /** 連到指定網路；連上後才把帳密存進 NVS。開放網路 pass 給空字串。 */
 void wifi_connect_to(const char *ssid, const char *pass);
 
+/** 忘記存著的網路：從 NVS 清掉並斷線。之後重開機也不會再用 menuconfig 的預設網路。 */
+void wifi_forget(void);
+
 /**
  * Wi-Fi 畫面打開時設成 true：沒連上時不自動重試（連線中沒辦法掃描）。
  * 關掉畫面時設回 false，恢復重試存著的網路。
