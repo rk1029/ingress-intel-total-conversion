@@ -47,18 +47,24 @@ IITC（瀏覽器／IITC Mobile）
 
 ## 3. 驗證過的
 
-- `idf.py build`（ESP-IDF **v5.4.2**，`C:\Espressif\esp-idf-v5.4.2`）成功，app 大小 0x13af20（約 1.26 MB），分割區剩 59%。
-- `main/` 沒有編譯錯誤。
-- LVGL 9.2 API 已對照 managed_components 的標頭檔：9.2 **沒有** `lv_label_set_recolor`，所以狀態列改用多個各自上色的 label；`lv_draw_triangle_dsc_t` 的欄位是 `bg_color`、`bg_opa`、`p[3]`。
+都在實機（Waveshare ESP32-S3-Touch-LCD-7，N16R8）上用 ESP-IDF **v5.3.6**（macOS）驗證過：
 
-## 4. 還沒驗證的（接手先做）
+- 建置、燒錄；螢幕、GT911 觸控、8 MB PSRAM、Wi-Fi、HTTPS（握手約 0.27 秒）。
+- plugin 0.2.1 從 IITC 自動送資料（IITC 正式版沒有 `IITC.hooks`，退回 `window.addHook`）；Chrome 接受自簽憑證後 `fetch` 正常。
+- 底圖：Esri 深灰底圖（CARTO 額度用完時自動改用）、z17 以上放大 z16 的圖磚；兩條連線同時下載。
+- 中文 Portal 名稱（Noto Sans TC Medium 燒在 `font` 分割區），縮放 16 以上地圖上顯示名稱。
+- 效能：真實拖曳每幀約 50–75 ms；協定上限的地圖（3000／3000／2000，約 740 KB）收得下、畫得出來。
+- 記憶體：開機後內部 RAM 約 32 KB（最低約 30 KB），PSRAM 剩約 1 MB 以上（看地圖大小）。
+- Wi-Fi 設定畫面：用暫時的測試介面驗證過掃描清單、輸入密碼、忘記網路、隱藏網路的版面，以及密碼錯誤後自動換回原本的網路。
+- ESP-IDF v5.5.7 也編譯、燒錄、測試過（功能和速度相同，內部 RAM 少約 18 KB），之後退回 v5.3.6。
 
-1. **燒到實機**：螢幕、觸控、Wi-Fi、HTTPS 握手。`idf.py menuconfig` 填 Wi-Fi 後執行 `idf.py flash monitor`。
-2. **plugin lint**：這台電腦沒有 Node.js，`npx eslint plugins/esp32-display.js` 沒跑過。只依 `.prettierrc`（printWidth 160）手動對齊過格式。
-3. **plugin 實際送資料**：確認 Chrome 接受自簽憑證之後 `fetch` 能成功；也要確認 Chrome「Local Network Access」權限提示的行為。IITC Mobile 的 `IITC_WebViewClient.onReceivedSslError` 會跳出對話框，理論上按 continue 就能用。
-4. **效能**：大量 Link／Field（數千個）時，拖曳的幀率和 JSON 解析時間。server log 有 `map parsed in N ms`。
-5. **記憶體**：開機 log 會印出內部 RAM 和 PSRAM 剩餘量；HTTPS 握手時注意內部 RAM。`GET /api/status` 也看得到。
-6. **Tiny TTF**：用 OFL 授權的 TrueType 中文字型測試，例如有 glyf 外框的字型。CFF 的 .otf 不支援，`font.c` 會檢查並拒絕。
+## 4. 還沒驗證的
+
+1. **Wi-Fi 畫面的手指操作**：掃描、選網路、輸入密碼、忘記網路，都還沒有人在螢幕上實際點過。
+2. **連上真的隱藏網路**：手動輸入名稱的流程只確認過版面。
+3. **忘記網路後重開機**：應該停在 Wi-Fi 畫面、不退回 menuconfig 的預設網路，沒有實際測過。
+4. **plugin lint**：`npx eslint plugins/esp32-display.js` 沒跑過（要先 `npm install`），只照 `.prettierrc`（printWidth 160）手動對齊過格式。
+5. **IITC Mobile**：只在桌機瀏覽器（Tampermonkey）用過；IITC Mobile 的 SSL 錯誤對話框按 continue 後能不能送，還沒試。
 
 ## 5. 已知問題與風險
 
@@ -74,10 +80,26 @@ IITC（瀏覽器／IITC Mobile）
 
 ## 6. 可能的下一步
 
-- 板子 → IITC 雙向：plugin 輪詢 `GET /api/events`，在板子上點 Portal 時，IITC 跟著選取。
-- 圖磚下載：已經是兩條連線同時下載。試過預抓畫面外圍一圈（存壓縮原檔、拖過去只要解碼），實測沒有變快
-  （瓶頸在送地圖＋重畫，或 Esri 產生新圖磚），反而多佔約 380 KB PSRAM、內部 RAM 最低掉到 20 KB，所以拿掉了。
-  第三條連線每條約多用 6–10 KB 內部 RAM，目前最低只剩約 30 KB，不建議。
+依建議的先後排列：
+
+1. **實機確認 Wi-Fi 畫面還沒測到的部分**：用手指操作掃描、選網路、輸入密碼；連一個真的隱藏網路；
+   「忘記這個網路」後重開機，確認不會退回 menuconfig 的預設網路。這幾項只用暫時的測試介面和截圖驗證過。
+2. **plugin 跑 ESLint**：這台 Mac 已經有 Node.js，`npm install` 後執行 `npx eslint plugins/esp32-display.js`，目前只照 `.prettierrc` 手動對齊過格式。
+3. **板子 → IITC 雙向**：plugin 輪詢 `GET /api/events`，在板子上點 Portal 時，IITC 跟著選取。
+4. **收地圖不再整份讀進記憶體**：現在原文要一整塊連續的 PSRAM（上限 1 MB），很大的地圖要先釋放圖磚快取才放得下，
+   底圖會消失約 2 秒。改成從 socket 邊收邊解析，就不用這塊緩衝區；`model.c` 的解析器要改成可以分段補資料，陣列也要改成先配置再縮小。
+5. **縮小時 Portal 太擠**：z15 以下 Portal 圓點互相重疊，可以在低縮放時畫小一點，或只畫等級高的。
+6. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
+7. **資訊面板會蓋住右下角的底圖出處**：面板打開時，出處可以移到左邊。
+8. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
+   最低只剩 11 KB。要把 Wi-Fi／lwIP 的緩衝區移到 PSRAM 才適合升級（程式已經改用 `strlcpy`，能直接用 5.5 編譯）。
+
+不建議再做的（已經實測過）：
+
+- **預抓畫面外圍的圖磚**（存壓縮原檔、拖過去只要解碼）：實測沒有變快，瓶頸在送地圖＋重畫，或 Esri 產生新圖磚；
+  反而多佔約 380 KB PSRAM，內部 RAM 最低掉到 20 KB。
+- **第三條圖磚下載連線**：每條約多用 6–10 KB 內部 RAM，現在最低只剩約 30 KB。
+- **TLS session ticket 加速圖磚下載**：見上面「已知問題與風險」，會弄壞 heap。
 
 ## 6.5 後續已完成（2026-12-22，在 macOS + ESP-IDF v5.3 上）
 
@@ -98,6 +120,13 @@ IITC（瀏覽器／IITC Mobile）
   - z17 以上 Esri 沒有圖磚，要把 z16 的圖磚放大：LVGL 的縮放很慢（一幀 3 秒），所以整數倍放大也自己貼（`blit_tile_scaled`）。
   - 左右拖曳時補畫的是 4×440 的直條，三角形一列一列畫要算 440 列；所以直條改成 x、y 對調一欄一欄畫（`field_layer_build` 的 `tr`），一條從 170 ms 降到 15 ms。
   - 用 `GET /api/perf` 看真實拖曳時的數字，比 `GET /api/bench` 的模擬可靠（模擬每幀只拖 4 像素）。
+
+## 6.6 後續已完成（2026-12-23）
+
+- 板子上設定 Wi-Fi：掃描、選網路、螢幕鍵盤輸入密碼、忘記網路、手動輸入隱藏網路（`main/ui_wifi.c`）。
+- z15 縮小時 Portal 圓點改成自己畫（預先算好的反鋸齒遮罩），3000 個 Portal 重畫快取從畫不完降到約 0.2 秒。
+- 超大地圖：原文或解析時 PSRAM 不夠，先釋放圖磚快取的像素再重試；協定上限（約 740 KB）實測收得下。
+- 圖磚改成兩條連線同時下載：換到新地點載滿 12 張，沒去過的地點 5.4 → 3.2 秒，去過的 1.5 → 1.1 秒；拖曳手感不受影響。
 
 ## 7. 建置環境備註
 
