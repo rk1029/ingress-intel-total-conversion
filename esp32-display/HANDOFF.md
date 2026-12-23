@@ -68,6 +68,8 @@ IITC（瀏覽器／IITC Mobile）
 3. **忘記網路後重開機**：應該停在 Wi-Fi 畫面、不退回 menuconfig 的預設網路，沒有實際測過。
 4. **IITC Mobile**：只在桌機瀏覽器（Tampermonkey）用過；IITC Mobile 的 SSL 錯誤對話框按 continue 後能不能送、
    選取同步的輪詢在手機上正不正常，都還沒試。
+5. **IITC 沒開時的面板提示**：IITC 沒在輪詢時，面板應該顯示「Open IITC with the ESP32 display plugin 0.3.0+…」；
+   測試時使用者的 IITC 一直開著，只截到「Loading mods and resonators from IITC...」那句。
 
 ## 5. 已知問題與風險
 
