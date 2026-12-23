@@ -37,7 +37,7 @@ IITC（瀏覽器／IITC Mobile）
 | `main/model.c/.h` | 地圖用自己寫的串流解析器直接讀進 model（cJSON 的樹太大，見下面）；Portal 詳細資料用 cJSON（hook 到 PSRAM）。座標在解析時就投影成「相對 IITC 中心的像素」，用 float 存 |
 | `main/geo.c/.h` | Web Mercator；Cohen–Sutherland 裁線、Sutherland–Hodgman 裁三角形（避免 LVGL 整數座標溢位） |
 | `main/ui.c/.h` | 狀態列、地圖（`LV_EVENT_DRAW_MAIN` 自己畫）、縮放按鈕、Portal 資訊面板；拖曳快取、Field／Link 光柵化、效能測試 |
-| `main/tiles.c/.h` | 底圖圖磚下載、解碼、LRU 快取（16 張，PSRAM）；主要來源失敗時改用備用來源 |
+| `main/tiles.c/.h` | 底圖圖磚下載（兩個任務、各一條保留的連線）、解碼、LRU 快取（16 張，PSRAM）；主要來源失敗時改用備用來源 |
 | `main/perf.c/.h` | 每秒一筆的效能紀錄（CPU、任務、重畫、觸控讀取、記憶體），保留 120 秒，給 `GET /api/perf` |
 | `main/lv_mem_psram.c` | LVGL 的記憶體配置（`LV_USE_CUSTOM_MALLOC`）：優先 PSRAM |
 | `main/font.c/.h` | 從 `font` 分割區 mmap .ttf，用 LVGL Tiny TTF 載入；沒有字型時退回 Montserrat |
@@ -75,7 +75,9 @@ IITC（瀏覽器／IITC Mobile）
 ## 6. 可能的下一步
 
 - 板子 → IITC 雙向：plugin 輪詢 `GET /api/events`，在板子上點 Portal 時，IITC 跟著選取。
-- 圖磚下載：每張都要重新 TLS 握手（約 0.6 秒）。可以試著同時開兩條下載，或換成保留連線的圖磚來源。
+- 圖磚下載：已經是兩條連線同時下載。試過預抓畫面外圍一圈（存壓縮原檔、拖過去只要解碼），實測沒有變快
+  （瓶頸在送地圖＋重畫，或 Esri 產生新圖磚），反而多佔約 380 KB PSRAM、內部 RAM 最低掉到 20 KB，所以拿掉了。
+  第三條連線每條約多用 6–10 KB 內部 RAM，目前最低只剩約 30 KB，不建議。
 
 ## 6.5 後續已完成（2026-12-22，在 macOS + ESP-IDF v5.3 上）
 

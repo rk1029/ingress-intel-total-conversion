@@ -20,8 +20,10 @@ static const char *TAG = "tiles";
 /* 800×440 的地圖最多同時看到 5×3 = 15 張（一般是 4×3）；PSRAM 還要留給拖曳快取和 field 圖層 */
 #define CACHE_TILES     16
 #define TILE_BYTES      (TILES_PX * TILES_PX * 2)
-#define MAX_DOWNLOAD    (256 * 1024)
+#define MAX_DOWNLOAD    (192 * 1024)   /* 每條連線一份；衛星圖等 JPEG 一張可到 100 KB 以上 */
 #define QUEUE_LEN       24
+/* 同時下載的條數：一條在等網路時，另一條可以下載或解碼 */
+#define WORKERS         2
 #define RETRY_FAILED_US (30 * 1000 * 1000)
 /* 只下載最近兩幀還要用的圖磚；拖曳時滑過去的就不抓了 */
 #define WANTED_FRAMES   2
@@ -57,17 +59,23 @@ static uint32_t s_gen;
 static tiles_source_t s_src[2];
 static int s_active;
 static unsigned s_loaded, s_failed;
+static uint64_t s_dl_us_sum, s_dec_us_sum;
+static uint32_t s_dl_us_max, s_connects, s_downloads;
+
 /* 有新圖磚或換了來源，地圖要重畫。不在下載任務裡拿 LVGL 鎖：地圖很密時一次重畫要好幾秒，
  * 拿不到鎖就不會重畫，也就不會再要新的圖磚，整個停住（實測）。由 UI 的計時器來看這個旗標。 */
 static bool s_dirty;
 
-/* 以下只在下載任務裡用 */
-static uint8_t *s_dl;
-static size_t s_dl_len;
-static bool s_dl_overflow;
-static esp_http_client_handle_t s_client;
-static char s_client_host[96];
-static uint8_t *s_jpeg_pool;
+/* 每個下載任務自己的東西 */
+typedef struct {
+    uint8_t *dl;
+    size_t dl_len;
+    bool dl_overflow;
+    esp_http_client_handle_t client;
+    char host[96];
+    uint8_t *jpeg_pool;
+} worker_t;
+static worker_t s_workers[WORKERS];
 
 static bool same_key(const tile_t *t, int z, int x, int y)
 {
@@ -211,6 +219,7 @@ out:
     return img;
 }
 
+
 bool tiles_take_dirty(void)
 {
     if (!s_lock) return false;
@@ -234,6 +243,14 @@ void tiles_stats(unsigned *cached, unsigned *loaded, unsigned *failed)
     *cached = n;
     *loaded = s_loaded;
     *failed = s_failed;
+}
+
+void tiles_timing(unsigned *dl_avg_ms, unsigned *dl_max_ms, unsigned *dec_avg_ms, unsigned *connects)
+{
+    *dl_avg_ms = (unsigned)(s_dl_us_sum / (s_downloads ? s_downloads : 1) / 1000);
+    *dl_max_ms = s_dl_us_max / 1000;
+    *dec_avg_ms = (unsigned)(s_dec_us_sum / (s_loaded ? s_loaded : 1) / 1000);
+    *connects = s_connects;
 }
 
 /* ---------- 下載 ---------- */
@@ -281,12 +298,13 @@ static bool build_url(const char *tmpl, int z, int x, int y, char *out, size_t s
 
 static esp_err_t http_event(esp_http_client_event_t *evt)
 {
+    worker_t *w = evt->user_data;
     if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data_len > 0) {
-        if (s_dl_len + evt->data_len > MAX_DOWNLOAD) {
-            s_dl_overflow = true;
+        if (w->dl_len + evt->data_len > MAX_DOWNLOAD) {
+            w->dl_overflow = true;
         } else {
-            memcpy(s_dl + s_dl_len, evt->data, evt->data_len);
-            s_dl_len += evt->data_len;
+            memcpy(w->dl + w->dl_len, evt->data, evt->data_len);
+            w->dl_len += evt->data_len;
         }
     }
     return ESP_OK;
@@ -302,28 +320,28 @@ static void host_of(const char *url, char *out, size_t size)
     out[n] = '\0';
 }
 
-static void client_reset(void)
+static void client_reset(worker_t *w)
 {
-    if (s_client) {
-        esp_http_client_cleanup(s_client);
-        s_client = NULL;
+    if (w->client) {
+        esp_http_client_cleanup(w->client);
+        w->client = NULL;
     }
-    s_client_host[0] = '\0';
+    w->host[0] = '\0';
 }
 
-/* 下載到 s_dl。同一個主機時沿用同一條連線（keep-alive），省掉每張圖磚一次 TLS 握手。
- * CartoDB 對 HTTP/1.1 一律回 Connection: close，所以實際上每張都重新連線（約 0.6 秒）。
+/* 下載到 w->dl。同一個主機時沿用同一條連線（keep-alive），省掉每張圖磚一次 TLS 握手。
+ * Esri 會保留連線（實測一張約 115 ms）；CartoDB 對 HTTP/1.1 一律回 Connection: close，每張都重新連線（約 0.6 秒）。
  * 不要開 CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS 來加速：和 MBEDTLS_DYNAMIC_BUFFER 一起用時，
  * 關閉連線會弄壞 heap（實測 tlsf assert）。 */
 /* @param[out] status HTTP 狀態碼；連線失敗時是 0 */
-static bool download(const char *url, int *status_out)
+static bool download(worker_t *w, const char *url, int *status_out)
 {
     *status_out = 0;
-    char host[sizeof(s_client_host)];
+    char host[sizeof(w->host)];
     host_of(url, host, sizeof(host));
-    if (s_client && strcmp(host, s_client_host) != 0) client_reset();
+    if (w->client && strcmp(host, w->host) != 0) client_reset(w);
 
-    if (!s_client) {
+    if (!w->client) {
         const esp_http_client_config_t cfg = {
             .url = url,
             .crt_bundle_attach = esp_crt_bundle_attach,
@@ -332,27 +350,29 @@ static bool download(const char *url, int *status_out)
             .buffer_size = 2048,
             .buffer_size_tx = 1024,
             .keep_alive_enable = true,
+            .user_data = w,
             .user_agent = "IITC-display/0.2 (ESP32-S3; +https://github.com/IITC-CE/ingress-intel-total-conversion)",
         };
-        s_client = esp_http_client_init(&cfg);
-        if (!s_client) return false;
-        strlcpy(s_client_host, host, sizeof(s_client_host));
+        w->client = esp_http_client_init(&cfg);
+        if (!w->client) return false;
+        s_connects++;
+        strlcpy(w->host, host, sizeof(w->host));
     } else {
-        esp_http_client_set_url(s_client, url);
+        esp_http_client_set_url(w->client, url);
     }
 
-    s_dl_len = 0;
-    s_dl_overflow = false;
-    const esp_err_t err = esp_http_client_perform(s_client);
-    const int status = err == ESP_OK ? esp_http_client_get_status_code(s_client) : 0;
+    w->dl_len = 0;
+    w->dl_overflow = false;
+    const esp_err_t err = esp_http_client_perform(w->client);
+    const int status = err == ESP_OK ? esp_http_client_get_status_code(w->client) : 0;
     *status_out = status;
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "%s: %s", url, esp_err_to_name(err));
-        client_reset();
+        client_reset(w);
         return false;
     }
-    if (status != 200 || s_dl_overflow || s_dl_len == 0) {
-        ESP_LOGW(TAG, "%s: HTTP %d, %u bytes%s", url, status, (unsigned)s_dl_len, s_dl_overflow ? " (too big)" : "");
+    if (status != 200 || w->dl_overflow || w->dl_len == 0) {
+        ESP_LOGW(TAG, "%s: HTTP %d, %u bytes%s", url, status, (unsigned)w->dl_len, w->dl_overflow ? " (too big)" : "");
         return false;
     }
     return true;
@@ -419,11 +439,11 @@ static int jpeg_out(JDEC *jd, void *bitmap, JRECT *rect)
     return 1;
 }
 
-static bool decode_jpeg(const uint8_t *data, size_t len, uint16_t *out)
+static bool decode_jpeg(worker_t *w, const uint8_t *data, size_t len, uint16_t *out)
 {
     jpeg_ctx_t ctx = {.data = data, .len = len, .out = out};
     JDEC jd;
-    JRESULT rc = jd_prepare(&jd, jpeg_in, s_jpeg_pool, JPEG_POOL, &ctx);
+    JRESULT rc = jd_prepare(&jd, jpeg_in, w->jpeg_pool, JPEG_POOL, &ctx);
     if (rc != JDR_OK || jd.width != TILES_PX || jd.height != TILES_PX) {
         ESP_LOGW(TAG, "JPEG: prepare %d, %ux%u", rc, rc == JDR_OK ? jd.width : 0, rc == JDR_OK ? jd.height : 0);
         return false;
@@ -436,13 +456,13 @@ static bool decode_jpeg(const uint8_t *data, size_t len, uint16_t *out)
     return true;
 }
 
-static bool decode(const uint8_t *data, size_t len, uint16_t *out)
+static bool decode(worker_t *w, const uint8_t *data, size_t len, uint16_t *out)
 {
     if (len > 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') {
         return decode_png(data, len, out);
     }
     if (len > 4 && data[0] == 0xFF && data[1] == 0xD8) {
-        return decode_jpeg(data, len, out);
+        return decode_jpeg(w, data, len, out);
     }
     ESP_LOGW(TAG, "not a PNG or JPEG (%u bytes, starts %02x %02x)", (unsigned)len, data[0], data[1]);
     return false;
@@ -450,65 +470,91 @@ static bool decode(const uint8_t *data, size_t len, uint16_t *out)
 
 /* ---------- 下載任務 ---------- */
 
+/* 主要來源回 HTTP 錯誤（金鑰額度用完、要金鑰、被擋）：整張地圖改用替代來源。呼叫端拿著 s_lock */
+static void maybe_fallback_locked(int status, int active, uint32_t gen)
+{
+    if (status >= 400 && active == 0 && s_active == 0 && gen == s_gen && s_src[1].url[0]) {
+        s_active = 1;
+        flush_locked();
+        s_dirty = true;
+        ESP_LOGW(TAG, "base map answered HTTP %d: switching to %s", status, s_src[1].url);
+    }
+}
+
+static bool timed_download(worker_t *w, const char *url, int *status)
+{
+    const int64_t t0 = esp_timer_get_time();
+    const bool ok = download(w, url, status);
+    if (ok) {
+        const uint32_t dl = (uint32_t)(esp_timer_get_time() - t0);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_downloads++;
+        s_dl_us_sum += dl;
+        if (dl > s_dl_us_max) s_dl_us_max = dl;
+        xSemaphoreGive(s_lock);
+    }
+    return ok;
+}
+
+
+/* 畫面要用的圖磚：有原檔就直接解碼，沒有就下載 */
+static void handle_tile(worker_t *w, const tile_req_t *req, char *url, size_t url_size)
+{
+    char tmpl[sizeof(s_src[0].url)];
+    tile_t *t = &s_tiles[req->idx];
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool wanted = t->state == T_LOADING && same_key(t, req->z, req->x, req->y) && t->gen == s_gen &&
+                        (s_frame - t->used_frame) < WANTED_FRAMES;
+    const uint32_t gen = s_gen;
+    const int active = s_active;
+    memcpy(tmpl, s_src[active].url, sizeof(tmpl));
+    if (!wanted && t->state == T_LOADING && same_key(t, req->z, req->x, req->y)) t->state = T_EMPTY;
+    xSemaphoreGive(s_lock);
+    if (!wanted) return;
+
+    if (!t->px) {
+        t->px = heap_caps_malloc(TILE_BYTES, MALLOC_CAP_SPIRAM);
+        if (t->px) {
+            t->dsc = (lv_image_dsc_t){
+                .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
+                           .w = TILES_PX, .h = TILES_PX, .stride = TILES_PX * 2},
+                .data_size = TILE_BYTES,
+                .data = (const uint8_t *)t->px,
+            };
+        }
+    }
+
+    int status = 0;
+    bool ok = t->px && build_url(tmpl, req->z, req->x, req->y, url, url_size) && timed_download(w, url, &status);
+    const int64_t t1 = esp_timer_get_time();
+    ok = ok && decode(w, w->dl, w->dl_len, t->px);
+    const uint32_t dec = (uint32_t)(esp_timer_get_time() - t1);
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool still = t->state == T_LOADING && same_key(t, req->z, req->x, req->y) && t->gen == gen;
+    if (still) {
+        t->state = ok ? T_READY : T_FAILED;
+        t->failed_at = ok ? 0 : esp_timer_get_time();
+    }
+    if (ok) {
+        s_loaded++;
+        s_dec_us_sum += dec;
+    } else {
+        s_failed++;
+    }
+    if (!ok) maybe_fallback_locked(status, active, gen);
+    if (still && ok) s_dirty = true;
+    xSemaphoreGive(s_lock);
+}
+
 static void tiles_task(void *arg)
 {
-    (void)arg;
+    worker_t *w = arg;
     tile_req_t req;
-    char tmpl[sizeof(s_src[0].url)];
     char url[sizeof(s_src[0].url) + 32];
     for (;;) {
-        if (xQueueReceive(s_queue, &req, portMAX_DELAY) != pdTRUE) continue;
-        tile_t *t = &s_tiles[req.idx];
-
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        const bool wanted = t->state == T_LOADING && same_key(t, req.z, req.x, req.y) && t->gen == s_gen &&
-                            (s_frame - t->used_frame) < WANTED_FRAMES;
-        const uint32_t gen = s_gen;
-        const int active = s_active;
-        memcpy(tmpl, s_src[active].url, sizeof(tmpl));
-        if (!wanted && t->state == T_LOADING && same_key(t, req.z, req.x, req.y)) t->state = T_EMPTY;
-        xSemaphoreGive(s_lock);
-        if (!wanted) continue;
-
-        if (!t->px) {
-            t->px = heap_caps_malloc(TILE_BYTES, MALLOC_CAP_SPIRAM);
-            if (t->px) {
-                t->dsc = (lv_image_dsc_t){
-                    .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
-                               .w = TILES_PX, .h = TILES_PX, .stride = TILES_PX * 2},
-                    .data_size = TILE_BYTES,
-                    .data = (const uint8_t *)t->px,
-                };
-            }
-        }
-
-        const int64_t t0 = esp_timer_get_time();
-        int status = 0;
-        bool ok = t->px && build_url(tmpl, req.z, req.x, req.y, url, sizeof(url)) && download(url, &status) &&
-                  decode(s_dl, s_dl_len, t->px);
-        ESP_LOGD(TAG, "z%d/%d/%d %s in %lld ms", req.z, req.x, req.y, ok ? "ok" : "failed",
-                 (long long)((esp_timer_get_time() - t0) / 1000));
-
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        const bool still = t->state == T_LOADING && same_key(t, req.z, req.x, req.y) && t->gen == gen;
-        if (still) {
-            t->state = ok ? T_READY : T_FAILED;
-            t->failed_at = ok ? 0 : esp_timer_get_time();
-        }
-        if (ok) {
-            s_loaded++;
-        } else {
-            s_failed++;
-        }
-        /* 主要來源回 HTTP 錯誤（金鑰額度用完、要金鑰、被擋）：整張地圖改用替代來源 */
-        if (!ok && status >= 400 && active == 0 && s_active == 0 && gen == s_gen && s_src[1].url[0]) {
-            s_active = 1;
-            flush_locked();
-            s_dirty = true;
-            ESP_LOGW(TAG, "base map answered HTTP %d: switching to %s", status, s_src[1].url);
-        }
-        if (still && ok) s_dirty = true;
-        xSemaphoreGive(s_lock);
+        if (xQueueReceive(s_queue, &req, portMAX_DELAY) == pdTRUE) handle_tile(w, &req, url, sizeof(url));
     }
 }
 
@@ -516,14 +562,27 @@ void tiles_init(void)
 {
     SemaphoreHandle_t lock = xSemaphoreCreateMutex();
     s_queue = xQueueCreate(QUEUE_LEN, sizeof(tile_req_t));
-    s_dl = heap_caps_malloc(MAX_DOWNLOAD, MALLOC_CAP_SPIRAM);
-    s_jpeg_pool = heap_caps_malloc(JPEG_POOL, MALLOC_CAP_SPIRAM);
-    /* 內部 RAM 很少（LCD bounce buffer 用掉大半），堆疊放 PSRAM；這個任務不寫 Flash */
-    if (!lock || !s_queue || !s_dl || !s_jpeg_pool ||
-        xTaskCreatePinnedToCoreWithCaps(tiles_task, "tiles", 12 * 1024, NULL, 4, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
-        /* s_lock 維持 NULL：其他函式都會直接返回，地圖照常顯示，只是沒有底圖 */
+    if (!lock || !s_queue) {
         ESP_LOGE(TAG, "out of memory: no base map");
         return;
     }
     s_lock = lock;
+    /* 內部 RAM 很少（LCD bounce buffer 用掉大半），堆疊放 PSRAM；這些任務不寫 Flash */
+    int started = 0;
+    for (int i = 0; i < WORKERS; i++) {
+        worker_t *w = &s_workers[i];
+        w->dl = heap_caps_malloc(MAX_DOWNLOAD, MALLOC_CAP_SPIRAM);
+        w->jpeg_pool = heap_caps_malloc(JPEG_POOL, MALLOC_CAP_SPIRAM);
+        char name[8];
+        snprintf(name, sizeof(name), "tiles%d", i);
+        if (w->dl && w->jpeg_pool &&
+            xTaskCreatePinnedToCoreWithCaps(tiles_task, name, 12 * 1024, w, 4, NULL, 0, MALLOC_CAP_SPIRAM) == pdPASS) {
+            started++;
+        }
+    }
+    if (!started) {
+        /* s_lock 設回 NULL：其他函式都會直接返回，地圖照常顯示，只是沒有底圖 */
+        s_lock = NULL;
+        ESP_LOGE(TAG, "out of memory: no base map");
+    }
 }

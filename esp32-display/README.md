@@ -122,8 +122,9 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 - 底圖回 HTTP 錯誤時（例如 CARTO 金鑰的每月額度用完時回 429），板子整張地圖改用
   **Esri World Dark Gray Base**（不需要金鑰），直到 plugin 送來不同的底圖或重開機。
 - 圖磚是 256×256 的 PNG 或 JPEG，下載後解碼成 RGB565，快取 16 張在 PSRAM。一個畫面約 12 張。
-- 同一個主機會沿用同一條連線（keep-alive）。Esri 會保留連線，每張約 0.1 秒下載加 0.05 秒解碼；
-  CartoDB 每次回應都關閉連線，每張都要重新做 TLS 握手，大約 0.6 秒，第一次載滿一個畫面約 8 秒。
+- 兩個下載任務同時下載，各自沿用同一條連線（keep-alive）。Esri 會保留連線；CDN 有快取的圖磚每張約 0.1 秒，
+  沒去過的地點 Esri 要當場產生，每張 0.3–0.5 秒。換到新地點時載滿 12 張：去過的約 1.1 秒（一條連線時 1.5 秒），
+  沒去過的約 3.2 秒（一條連線時 5.4 秒）。CartoDB 每次回應都關閉連線，每張都要重新做 TLS 握手，大約 0.6 秒。
 - 縮放超過底圖的最大等級時（Esri 只到 z16），用最大等級的圖磚放大顯示，會比較模糊。
 - 右下角顯示底圖出處，這是 CARTO、OpenStreetMap、Esri 的使用條件。
 
@@ -167,7 +168,8 @@ python -m esptool --chip esp32s3 write_flash 0x310000 NotoSansTC-Medium.ttf
 }
 ```
 
-`GET /api/status` 回傳收到的次數、距上次更新的毫秒數、剩餘記憶體和圖磚數（快取中、成功、失敗）。
+`GET /api/status` 回傳收到的次數、距上次更新的毫秒數、剩餘記憶體和圖磚數（快取中、成功、失敗），
+以及圖磚的平均／最長下載時間、平均解碼時間和開過幾條連線（`downloadAvgMs`、`downloadMaxMs`、`decodeAvgMs`、`connects`）。
 
 `GET /api/screenshot` 回傳目前畫面的 800×480 BMP，大約 750 KB（除錯用）。
 

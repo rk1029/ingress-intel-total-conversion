@@ -4,8 +4,8 @@
  * 底圖圖磚：從網路下載 256×256 的 PNG／JPEG 圖磚，解碼成 RGB565 放在 PSRAM 的快取裡。
  * 圖磚網址格式由 IITC plugin 送來（IITC 目前的底圖；Google 底圖時是 CartoDB Dark Matter）。
  *
- * 下載和解碼在自己的任務（Core 0）裡做；UI 在畫圖時呼叫 tiles_get()，沒有的圖磚會排進下載佇列，
- * 下載好之後由下載任務拿 LVGL 鎖重畫地圖。
+ * 下載和解碼在兩個任務（Core 0）裡做，各用一條保留的連線；UI 在畫圖時呼叫 tiles_get()，
+ * 沒有的圖磚會排進下載佇列，下載好之後設旗標，UI 的計時器看到就重畫地圖（tiles_take_dirty）。
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -67,6 +67,9 @@ bool tiles_take_dirty(void);
 
 /** 給 /api/status：快取中的圖磚數、成功和失敗的下載次數。 */
 void tiles_stats(unsigned *cached, unsigned *loaded, unsigned *failed);
+
+/** 下載的時間統計（成功的圖磚）：平均和最長下載毫秒、平均解碼毫秒、開過幾條新連線。 */
+void tiles_timing(unsigned *dl_avg_ms, unsigned *dl_max_ms, unsigned *dec_avg_ms, unsigned *connects);
 
 #ifdef __cplusplus
 }
