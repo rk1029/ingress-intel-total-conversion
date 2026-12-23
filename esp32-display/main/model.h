@@ -108,6 +108,15 @@ void model_init(void);
  * @return 新的 model，失敗時 NULL
  */
 model_map_t *model_parse_map(const char *json, size_t len, const char **err);
+
+/**
+ * 從串流讀地圖，邊收邊解析（不用先把整份 body 讀進記憶體）。view 必須在 portals、links、fields 前面。
+ * @param read    讀最多 n 個位元組到 dst，回傳讀到的位元組數；0 = 結束，負數 = 失敗
+ * @param on_oom  PSRAM 不夠時呼叫一次（讓出圖磚快取等），之後再試一次；可以是 NULL
+ */
+typedef int (*model_read_fn)(void *ctx, char *dst, size_t n);
+typedef void (*model_oom_fn)(void);
+model_map_t *model_parse_map_stream(model_read_fn read, void *read_ctx, model_oom_fn on_oom, const char **err);
 void model_free_map(model_map_t *m);
 
 /** 解析 POST /api/portal。 */

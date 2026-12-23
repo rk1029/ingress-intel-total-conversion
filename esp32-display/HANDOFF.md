@@ -34,8 +34,8 @@ IITC（瀏覽器／IITC Mobile）
 | `main/main.c` | 開機順序：NVS → board → 字型 → UI → Wi-Fi（拿 LVGL 鎖，避免寫 Flash 時讀字型）→ 背光 → server |
 | `main/wifi.c` | STA 連線，帳密存 NVS（沒有時用 Kconfig 的預設值）；掃描、連到指定網路（連上才存）、忘記網路（NVS 留空的 SSID，不再退回 Kconfig 預設值）、連不上時每 15 秒重試；mDNS `iitc-display.local` |
 | `main/ui_wifi.c/.h` | Wi-Fi 畫面（`lv_layer_top` 上的全螢幕物件，關掉就刪掉）：網路清單、螢幕鍵盤輸入密碼、隱藏網路手動輸入名稱、忘記網路、連線結果。沒有網路或連不上時由 `ui.c` 的狀態計時器自動打開，點狀態列左邊也能打開 |
-| `main/server.c` | HTTPS 443 + HTTP 80，CORS 和 `Access-Control-Allow-Private-Network`；body 讀進 PSRAM（上限 1 MB），原文或解析配置失敗時先 `ui_free_tile_memory()` 釋放圖磚像素再重試一次；在 Core 0 執行 |
-| `main/model.c/.h` | 地圖用自己寫的串流解析器直接讀進 model（cJSON 的樹太大，見下面）；Portal 詳細資料用 cJSON（hook 到 PSRAM）。座標在解析時就投影成「相對 IITC 中心的像素」，用 float 存 |
+| `main/server.c` | HTTPS 443 + HTTP 80，CORS 和 `Access-Control-Allow-Private-Network`；地圖的 body 直接從 socket 交給 `model_parse_map_stream`（上限 1 MB，不先讀進記憶體），解析失敗時把剩下的 body 讀掉；其他小的 body 讀進 PSRAM。在 Core 0 執行 |
+| `main/model.c/.h` | 地圖用自己寫的串流解析器邊收邊讀進 model（4 KB 窗口，陣列加倍成長，配置失敗時叫 `ui_free_tile_memory()` 再試一次；cJSON 的樹太大，見下面）；Portal 詳細資料用 cJSON（hook 到 PSRAM）。座標在解析時就投影成「相對 IITC 中心的像素」，用 float 存 |
 | `main/geo.c/.h` | Web Mercator；Cohen–Sutherland 裁線、Sutherland–Hodgman 裁三角形（避免 LVGL 整數座標溢位） |
 | `main/ui.c/.h` | 狀態列、地圖（`LV_EVENT_DRAW_MAIN` 自己畫）、縮放按鈕、Portal 資訊面板；拖曳快取、Field／Link 光柵化、效能測試 |
 | `main/tiles.c/.h` | 底圖圖磚下載（兩個任務、各一條保留的連線）、解碼、LRU 快取（16 張，PSRAM）；主要來源失敗時改用備用來源 |
@@ -94,8 +94,10 @@ IITC（瀏覽器／IITC Mobile）
 1. **實機確認 Wi-Fi 畫面還沒測到的部分**：用手指操作掃描、選網路、輸入密碼；連一個真的隱藏網路；
    「忘記這個網路」後重開機，確認不會退回 menuconfig 的預設網路。這幾項只用暫時的測試介面和截圖驗證過。
 2. **IITC Mobile 實測**：送地圖、接受自簽憑證，以及每秒輪詢 `GET /api/selection` 在手機上的耗電和背景行為，都只在桌機 Tampermonkey 上試過。
-3. **收地圖不再整份讀進記憶體**：現在原文要一整塊連續的 PSRAM（上限 1 MB），很大的地圖要先釋放圖磚快取才放得下，
-   底圖會消失約 2 秒。改成從 socket 邊收邊解析，就不用這塊緩衝區；`model.c` 的解析器要改成可以分段補資料，陣列也要改成先配置再縮小。
+3. **減少 PSRAM 碎片**：收地圖已經不用整份原文的緩衝區，但圖磚的像素（每張 128 KB）一張張配置、釋放，
+   加上每個 Portal 名稱一個小配置，PSRAM 總共剩 1 MB 以上時，最大的連續區塊有時只有 150–180 KB；
+   3000 個 Portal 的陣列（約 228 KB）放不下，還是要先釋放圖磚快取。可以讓圖磚用開機時配置好的固定 16 格，
+   名稱改放進一塊共用的字串區。
 4. **螢幕鍵盤只能輸入英數**：中文名稱的隱藏網路沒辦法手動輸入；企業版 Wi-Fi（WPA2-Enterprise）也不支援。
 5. **升級 ESP-IDF 5.5 前要先處理內部 RAM**：v5.5.7 實測能編譯、速度相同，但開機後內部 RAM 從約 49 KB 掉到 34 KB，
    最低只剩 11 KB。要把 Wi-Fi／lwIP 的緩衝區移到 PSRAM 才適合升級（程式已經改用 `strlcpy`，能直接用 5.5 編譯）。
@@ -134,6 +136,8 @@ IITC（瀏覽器／IITC Mobile）
 - 板子上設定 Wi-Fi：掃描、選網路、螢幕鍵盤輸入密碼、忘記網路、手動輸入隱藏網路（`main/ui_wifi.c`）。
 - z15 縮小時 Portal 圓點改成自己畫（預先算好的反鋸齒遮罩），3000 個 Portal 重畫快取從畫不完降到約 0.2 秒。
 - 超大地圖：原文或解析時 PSRAM 不夠，先釋放圖磚快取的像素再重試；協定上限（約 740 KB）實測收得下。
+- 收地圖改成從 socket 邊收邊解析（`model_parse_map_stream`），不再需要整份原文的連續緩衝區（上限 1 MB）；
+  740 KB 的地圖解析約 1.8 秒，跟以前差不多。格式錯誤（`view` 在陣列後面、截斷、版本不對）都回 400，同一條連線的下一個請求正常。
 - 圖磚改成兩條連線同時下載：換到新地點載滿 12 張，沒去過的地點 5.4 → 3.2 秒，去過的 1.5 → 1.1 秒；拖曳手感不受影響。
 - 下載失敗或拖曳時被丟掉的圖磚，畫面靜止時每 3 秒重新要求，不會一直留著黑塊。
 - plugin 跑 ESLint，修正唯一一處 Prettier 排版問題。

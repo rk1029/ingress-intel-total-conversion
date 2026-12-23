@@ -103,26 +103,60 @@ static esp_err_t options_handler(httpd_req_t *req)
     return httpd_resp_send(req, NULL, 0);
 }
 
+/* 地圖的 body 直接從 socket 讀給解析器，不先整份讀進記憶體 */
+typedef struct {
+    httpd_req_t *req;
+    size_t left;      /* 還沒讀的 body 位元組 */
+    bool failed;
+} body_reader_t;
+
+static int body_read(void *ctx, char *dst, size_t n)
+{
+    body_reader_t *r = ctx;
+    if (!r->left) return 0;
+    if (n > r->left) n = r->left;
+    for (int tries = 0; tries < 3; tries++) {
+        const int got = httpd_req_recv(r->req, dst, n);
+        if (got == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (got <= 0) break;
+        r->left -= (size_t)got;
+        return got;
+    }
+    r->failed = true;
+    return -1;
+}
+
+/* 解析失敗時把剩下的 body 讀掉，同一條連線的下一個請求才不會讀到殘留的資料 */
+static void body_drain(body_reader_t *r)
+{
+    char buf[256];
+    while (r->left && !r->failed) {
+        if (body_read(r, buf, sizeof(buf)) <= 0) break;
+    }
+}
+
 static esp_err_t map_post_handler(httpd_req_t *req)
 {
-    const char *err = NULL;
-    size_t len = 0;
-    char *body = read_body(req, &len, &err);
-    if (!body) return send_error(req, "400 Bad Request", err);
+    if (req->content_len == 0) return send_error(req, "400 Bad Request", "empty body");
+    if (req->content_len > MAX_BODY) return send_error(req, "400 Bad Request", "body too large");
 
+    const char *err = NULL;
+    body_reader_t r = {.req = req, .left = req->content_len};
     const int64_t t0 = esp_timer_get_time();
-    model_map_t *m = model_parse_map(body, len, &err);
-    if (!m && err && !strcmp(err, "out of memory")) {
-        /* 新舊兩份地圖加上原文放不下：讓出圖磚快取再解析一次 */
-        ESP_LOGW(TAG, "map parse out of memory (free %u, largest %u)",
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-        ui_free_tile_memory();
-        m = model_parse_map(body, len, &err);
+    /* PSRAM 不夠時（新舊兩份地圖都在），解析器會先叫 ui_free_tile_memory 讓出圖磚快取再試 */
+    model_map_t *m = model_parse_map_stream(body_read, &r, ui_free_tile_memory, &err);
+    if (!m) {
+        if (r.failed) err = "receive failed";
+        body_drain(&r);
+        if (r.failed) httpd_resp_set_hdr(req, "Connection", "close");
+        return send_error(req, "400 Bad Request", err);
     }
-    free(body);
-    if (!m) return send_error(req, "400 Bad Request", err);
-    ESP_LOGI(TAG, "map parsed in %d ms (%u bytes)", (int)((esp_timer_get_time() - t0) / 1000), (unsigned)len);
+    if (r.left) {
+        /* JSON 結束後還有東西（例如結尾的空白）：讀掉 */
+        body_drain(&r);
+    }
+    ESP_LOGI(TAG, "map parsed in %d ms (%u bytes, streamed)", (int)((esp_timer_get_time() - t0) / 1000),
+             (unsigned)req->content_len);
 
     ui_set_map(m); /* UI 接手這份 model */
     s_map_count++;
